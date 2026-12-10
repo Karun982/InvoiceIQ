@@ -3,8 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>InvoiceIQ — Autonomous Invoice Processing & Financial Intelligence</title>
-    <link rel="stylesheet" href="css/style.css?v=50">
+    <title>InvoiceIQ — AI-Powered Invoice Processing & Financial Intelligence</title>
+    <link rel="stylesheet" href="css/style.css?v=62">
     <script src="js/theme.js"></script>
 </head>
 <body>
@@ -39,12 +39,12 @@
 <section class="hero">
     <div class="container hero-grid">
         <div class="hero-copy">
-            <div class="kicker">FINANCE</div>
+            <div class="kicker">FINANCE INTELLIGENCE</div>
 
-            <h1>Invoices <span class="highlight-orange">post themselves</span><span class="period">.</span></h1>
+            <h1>Invoices <span class="highlight-orange">reconciled automatically</span><span class="period">.</span></h1>
 
             <p class="hero-description">
-                Vendor invoices land in your upload queue, get extracted automatically, and classified against your ledger. Finance reviews exceptions only. Everything else posts straight through.
+                Upload customer sales, vendor purchase, or expense invoices in PDF or image format. InvoiceIQ extracts structured line items, verifies taxes and subtotals, stores them in your local SQLite ledger, and lets you audit everything with AI.
             </p>
 
             <div class="hero-actions">
@@ -57,66 +57,66 @@
             </div>
         </div>
 
-        <!-- HERO RIGHT: AP INBOX MOCKUP WINDOW -->
+        <!-- HERO RIGHT: EXTRACTED INVOICE PREVIEW -->
         <div class="mockup-window">
             <div class="mockup-top">
                 <div class="dot red"></div>
                 <div class="dot yellow"></div>
                 <div class="dot green"></div>
-                <span class="mockup-title">AP Inbox - INV-2291.pdf</span>
+                <span class="mockup-title">Extracted Ledger — PUR-2026-0872.pdf</span>
             </div>
 
             <div class="mockup-body">
                 <div class="invoice-meta-row">
-                    <span class="label">VENDOR</span>
-                    <span class="val">Acme Industrial Supplies</span>
+                    <span class="label">COUNTERPARTY</span>
+                    <span class="val">ABC Technologies Pvt. Ltd.</span>
                 </div>
 
                 <div class="invoice-meta-row">
                     <span class="label">INVOICE NO.</span>
-                    <span class="val mono">INV-2291</span>
+                    <span class="val mono">PUR-2026-0872</span>
                 </div>
 
                 <div class="invoice-meta-row">
-                    <span class="label">PO MATCH</span>
-                    <span class="val mono">PO-10234</span>
+                    <span class="label">LEDGER TYPE</span>
+                    <span class="val mono">PURCHASE</span>
                 </div>
 
                 <div class="invoice-meta-row">
-                    <span class="label">GRN MATCH</span>
-                    <span class="val mono">GRN-10234</span>
+                    <span class="label">TAX (GST)</span>
+                    <span class="val num">₹51,300.00</span>
                 </div>
 
                 <div class="invoice-meta-row">
-                    <span class="label">AMOUNT</span>
-                    <span class="val num">₹48,920.00</span>
+                    <span class="label">TOTAL AMOUNT</span>
+                    <span class="val num">₹3,36,300.00</span>
                 </div>
 
                 <div class="line-items-header">
-                    LINE ITEMS MATCHED TO PO AND GOODS RECEIPT
+                    EXTRACTED LINE ITEMS &amp; MATH RECONCILIATION
                 </div>
 
                 <div class="line-item-row">
-                    <span>Steel brackets ×40</span>
-                    <strong class="num">₹32,000.00</strong>
+                    <span>Enterprise desktop computer ×5</span>
+                    <strong class="num">₹2,25,000.00</strong>
                 </div>
 
                 <div class="line-item-row">
-                    <span>Fixings pack ×20</span>
-                    <strong class="num">₹16,920.00</strong>
+                    <span>Managed network switch ×2</span>
+                    <strong class="num">₹60,000.00</strong>
                 </div>
 
                 <div class="match-pills">
-                    <span class="match-pill">PO ✓</span>
-                    <span class="match-pill">GRN ✓</span>
-                    <span class="match-pill">Invoice ✓</span>
+                    <span class="match-pill">OCR ✓</span>
+                    <span class="match-pill">GST Verified ✓</span>
+                    <span class="match-pill">Subtotal Reconciled ✓</span>
                 </div>
 
                 <div class="match-status-bar">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
                         <polyline points="20 6 9 17 4 12"></polyline>
                     </svg>
-                    <span>3-way matched, draft ready for Finance</span>
+                    <span>Saved to SQLite ledger &amp; ready for AI audit</span>
                 </div>
             </div>
         </div>
@@ -134,17 +134,17 @@
 
             <div class="trust-item">
                 <div class="trust-icon">✓</div>
-                <span>Private local database with zero model retraining</span>
+                <span>Local SQLite persistence with full CRUD inspection</span>
             </div>
 
             <div class="trust-item">
                 <div class="trust-icon">✓</div>
-                <span>Dual-ledger Sales & Purchase segregation</span>
+                <span>Sales, Purchase &amp; Expense ledger segregation</span>
             </div>
 
             <div class="trust-item">
                 <div class="trust-icon">✓</div>
-                <span>Conversational AI audit over extracted line items</span>
+                <span>Multi-invoice conversational AI grounded in extracted items</span>
             </div>
         </div>
     </div>
@@ -156,46 +156,46 @@
         <div class="kicker">HOW IT WORKS</div>
         <h2>A pipeline, not a pile.</h2>
         <p class="section-subtitle">
-            Every invoice moves through the same five steps. Most reach the end without anyone touching them. Anything that does not fit peels off to Finance with the detail attached.
+            Every uploaded document moves through the same five steps: OCR extraction, classification, mathematical reconciliation, local persistence, and conversational AI analysis.
         </p>
 
         <div class="pipeline-grid">
             <div class="pipeline-card">
                 <div class="pipeline-num">01</div>
                 <h4>Capture</h4>
-                <p>Invoice lands in your AP inbox or upload queue, any format.</p>
+                <p>Upload single or mixed batches of PDF, JPG, JPEG, or PNG invoices.</p>
             </div>
 
             <div class="pipeline-card">
                 <div class="pipeline-num">02</div>
                 <h4>Extract</h4>
-                <p>Vendor, amount, date and line items read automatically with OCR.</p>
+                <p>Azure Document Intelligence reads dates, parties, taxes, totals, and line items.</p>
             </div>
 
             <div class="pipeline-card">
                 <div class="pipeline-num">03</div>
-                <h4>Validate</h4>
-                <p>Checked against the matching PO and goods receipt.</p>
+                <h4>Classify</h4>
+                <p>Assign Sales, Purchase, or Expense per file—or let the AI classifier categorize it.</p>
             </div>
 
             <div class="pipeline-card">
                 <div class="pipeline-num">04</div>
-                <h4>Route</h4>
-                <p>Clean matches move straight to a draft for posting.</p>
+                <h4>Reconcile</h4>
+                <p>Check quantity × unit price against invoice subtotals and separate explicit vs. inferred tax.</p>
             </div>
 
             <div class="pipeline-card">
                 <div class="pipeline-num">05</div>
-                <h4>Post</h4>
-                <p>Finance approves, then it posts to your ERP and general ledger.</p>
+                <h4>Analyze</h4>
+                <p>Inspect every line item in the ledger and ask cross-invoice questions in AI Chat.</p>
             </div>
         </div>
 
         <div class="exception-box">
             <div class="exception-icon">⚐</div>
             <div>
-                <strong>Exception:</strong>
-                <span>New vendor, missing PO or amount outside tolerance, flagged to Finance with the detail attached. Nothing posts without it.</span>
+                <strong>Discrepancy Flagging:</strong>
+                <span>When an OCR line-item total disagrees with quantity × unit price or the invoice subtotal, InvoiceIQ preserves the raw OCR reading, reconciles where possible, and flags the discrepancy note for review.</span>
             </div>
         </div>
     </div>
@@ -205,48 +205,46 @@
 <section id="controls" class="controls-section">
     <div class="container">
         <div class="kicker">BUILT IN</div>
-        <h2>Control, not just speed.</h2>
+        <h2>Accuracy before answers.</h2>
         <p class="section-subtitle">
-            The automation does the keying. The checks that make Finance trust it are built into every invoice, not bolted on afterwards.
+            Financial totals and AI answers stay grounded in deterministic database calculations and visible line-item verification checks.
         </p>
 
         <div class="controls-grid">
             <div class="control-card">
                 <div class="control-icon">✓</div>
-                <h4>Vendor validation</h4>
-                <p>Every invoice is checked against your vendor master before it moves forward. An unrecognized vendor stops and routes to Finance.</p>
+                <h4>Counterparty routing</h4>
+                <p>Sales invoices prioritize Customer fields while Purchase and Expense bills prioritize Vendor fields so party names stay accurate.</p>
             </div>
 
             <div class="control-card">
                 <div class="control-icon">⚐</div>
-                <h4>Duplicate detection</h4>
-                <p>Checked against vendor and invoice number already in your ERP. A possible duplicate is flagged, never silently re-posted.</p>
+                <h4>Duplicate update handling</h4>
+                <p>Re-uploading the same transaction ID updates the existing ledger record and line items cleanly instead of inserting duplicate rows.</p>
             </div>
 
             <div class="control-card">
                 <div class="control-icon">❖</div>
-                <h4>Financial dimensions inherit, never guessed</h4>
-                <p>GL and cost-centre coding comes from the matched PO and goods receipt, the same source your team already trusts. The agent never assigns a code on its own.</p>
+                <h4>Transparent tax tracking</h4>
+                <p>Supports explicit TotalTax and CGST/SGST/IGST components without double-counting, clearly marking any inferred taxes.</p>
             </div>
 
             <div class="control-card">
                 <div class="control-icon">☑</div>
-                <h4>Audit trail by default</h4>
-                <p>Every read, match, flag and post is timestamped and logged, so Finance can trace any invoice back through the full chain.</p>
+                <h4>Currency-aware totals</h4>
+                <p>Calculates revenue, purchases, expenses, net balance, and net tax payable cleanly—including per-currency breakdowns when currencies mix.</p>
             </div>
         </div>
     </div>
 </section>
 
 <!-- GET STARTED SECTION -->
-<section style="padding: 70px 0 80px; text-align: center; background: var(--bg);">
-    <div class="container" style="max-width: 680px; margin: 0 auto;">
+<section class="cta-section">
+    <div class="container cta-container">
         <div class="kicker">GET STARTED</div>
-        <h2 style="font-size: clamp(28px, 3.5vw, 40px); font-weight: 800; color: var(--forest); margin-bottom: 14px; letter-spacing: -0.03em;">
-            Ready to process your invoices?
-        </h2>
-        <p style="font-size: 15px; color: var(--text-body); line-height: 1.6; margin-bottom: 26px;">
-            Upload your sales or purchase documents to extract line items, calculate taxes, and start querying your financial data immediately.
+        <h2>Ready to process your invoices?</h2>
+        <p>
+            Upload your sales, purchase, or expense documents to extract line items, inspect analytics, and start querying your financial ledger immediately.
         </p>
         <a href="upload.html" class="btn btn-primary" style="height: 44px; padding: 0 26px; font-size: 14px;">
             Open Document Workspace →
@@ -257,13 +255,13 @@
 </main>
 
 <!-- FOOTER -->
-<footer style="background: var(--bg-alt); border-top: 1px solid var(--border); padding: 40px 0; font-size: 13px; color: var(--text-muted);">
-    <div class="container" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:16px;">
-        <div style="font-weight:700; color:var(--forest);">
-            InvoiceIQ — Autonomous Invoice Processing
+<footer class="site-footer">
+    <div class="container site-footer-inner">
+        <div class="site-footer-brand">
+            InvoiceIQ — AI Invoice Processing
         </div>
         <div>
-            Built for modern finance and accounting workflows.
+            Built for transparent invoice extraction and ledger analysis.
         </div>
     </div>
 </footer>

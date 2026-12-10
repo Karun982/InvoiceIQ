@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AI Assistant — InvoiceIQ</title>
-    <link rel="stylesheet" href="css/style.css?v=43">
+    <link rel="stylesheet" href="css/style.css?v=62">
     <script src="js/theme.js"></script>
 </head>
 <body class="chat-page">
@@ -47,7 +47,7 @@
         </div>
 
         <a href="upload.html" class="sidebar-link">
-            <span>Documents Intake</span>
+            <span>Documents &amp; Ledger</span>
         </a>
 
         <a href="chat.html" class="sidebar-link active">
@@ -64,7 +64,7 @@
 
         <div class="sidebar-bottom">
             <strong>InvoiceIQ AI</strong>
-            Ask questions about the currently selected invoice. Grounded directly in extracted line items.
+            Ask questions across all uploaded sales, purchase, and expense invoices—grounded in extracted line items.
         </div>
     </aside>
 
@@ -108,9 +108,12 @@
                     </div>
                 </div>
 
-                <div class="chat-header-actions">
-                    <a href="upload.html" class="btn btn-secondary" style="font-size:12px;padding:6px 14px;height:auto;">
-                        + Upload invoices
+                <div class="chat-header-actions" style="display:flex;gap:8px;align-items:center;">
+                    <button id="clear-chat-btn" type="button" class="btn btn-secondary btn-sm">
+                        Clear chat
+                    </button>
+                    <a href="upload.html" class="btn btn-secondary btn-sm">
+                        + Upload
                     </a>
                 </div>
             </div>
@@ -125,7 +128,7 @@
                     <div class="message-content">
                         <div class="message-body">
                             <p class="chat-p">
-                                Hello. I am your financial intelligence assistant. I analyze all your uploaded sales and purchase invoices—calculating total revenues vs expenses, auditing line items, comparing tax collections vs payments, or deep-diving into any individual document.
+                                Hello. I am your financial intelligence assistant. I analyze all your uploaded sales, purchase, and expense invoices—calculating revenues vs costs, auditing line items, comparing tax collections vs payments, and keeping follow-up conversation context.
                             </p>
                         </div>
                     </div>
@@ -138,7 +141,7 @@
                     Sales vs Purchases
                 </button>
                 <button type="button" onclick="useSuggestion('Summarize all uploaded invoices and net balance')">
-                    Summarize Invoices & Net Balance
+                    Summarize Invoices &amp; Net Balance
                 </button>
                 <button type="button" onclick="useSuggestion('How much tax was collected vs paid?')">
                     Tax Breakdown
@@ -147,7 +150,7 @@
                     Purchase Line Items
                 </button>
                 <button type="button" onclick="useSuggestion('List all clients and vendor parties')">
-                    Vendors & Clients
+                    Vendors &amp; Clients
                 </button>
             </div>
 
@@ -156,11 +159,11 @@
                 <input
                     id="chat-input"
                     type="text"
-                    placeholder="Ask about your invoices (e.g. 'Compare sales vs purchases' or 'What are the items in Invoice #1?')..."
+                    placeholder="Ask about your invoices (e.g. 'Compare sales vs purchases' or 'What are the items in PUR-2026-0872?')..."
                     autocomplete="off"
                     aria-label="Ask about your invoices"
                 >
-                <button class="btn btn-primary" type="submit">
+                <button id="chat-send-btn" class="btn btn-primary" type="submit">
                     Send →
                 </button>
             </form>
@@ -169,17 +172,7 @@
     </main>
 </div>
 
-<!-- SCRIPTS & SUGGESTION HELPER -->
-<script>
-function useSuggestion(text) {
-    const input = document.getElementById("chat-input");
-    if (!input) return;
-    input.value = text;
-    input.focus();
-}
-</script>
-
-<script src="js/chat.js?v=43"></script>
+<script src="js/chat.js?v=62"></script>
 
 </body>
 </html>
