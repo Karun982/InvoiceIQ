@@ -7,6 +7,7 @@ InvoiceIQ is an end-to-end invoice extraction, reconciliation, persistence, and 
 ## Table of Contents
 
 - [Project Overview & Pages](#project-overview--pages)
+- [Screenshots](#screenshots)
 - [System Architecture & Data Flow](#system-architecture--data-flow)
 - [Core Capabilities](#core-capabilities)
 - [Module-by-Module Breakdown](#module-by-module-breakdown)
@@ -40,6 +41,19 @@ InvoiceIQ consists of three lightweight, responsive web pages backed by a single
 3. **Financial Intelligence Assistant (`frontend/chat.html` → `/ui/chat.html`)**
    - **Live Multi-Invoice Context Header:** Displays active document counts and loaded party names across Sales, Purchase, and Expense records (`● Live Context (All Invoices)`), along with **Clear chat** and **+ Upload** controls.
    - **Quick Suggestion Prompts & Multi-Turn Chat:** One-click financial queries (*Sales vs Purchases*, *Summarize Invoices & Net Balance*, *Tax Breakdown*, *Purchase Line Items*, *Vendors & Clients*), multi-turn conversation history (`history`), typing indicator, and a Markdown renderer supporting headings, lists, inline/fenced code blocks, and tables.
+
+---
+
+## Screenshots
+
+### 1. Landing Overview (`index.html`)
+![InvoiceIQ Landing Overview](docs/screenshots/landing-overview.jpg)
+
+### 2. Documents Intake Workspace (`upload.html`)
+![InvoiceIQ Documents Intake Workspace](docs/screenshots/documents-intake.jpg)
+
+### 3. Financial Intelligence Assistant (`chat.html`)
+![InvoiceIQ Financial Intelligence Assistant](docs/screenshots/ai-assistant.png)
 
 ---
 
@@ -168,6 +182,8 @@ InvoiceIQ/
 │   └── test_invoice_iq.py      # Extraction, math, DB, classifier & agent unit tests
 ├── data/
 │   └── invoices/               # Sample invoice PDFs (gitignored except .gitkeep)
+├── docs/
+│   └── screenshots/            # Application UI screenshots embedded in README
 ├── .env.example                # Environment variable template
 ├── .gitignore
 ├── invoiceiq.db                # Local SQLite database (created automatically on startup)
