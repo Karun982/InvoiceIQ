@@ -741,3 +741,243 @@ def test_purchase_invoice_raw_ocr_anomaly_reconciliation():
     assert ai_formatted["items"][1]["amount"] == 60000.0
     assert ai_formatted["items"][1]["raw_ocr_amount"] == 160000.0
     assert ai_formatted["items"][1]["is_inconsistent"] is True
+
+
+def test_party_name_extraction_respects_document_type_and_normalizes_newlines():
+    mock_fields = {
+        "InvoiceId": MockDocumentField(value_string="INV-2026-9999"),
+        "VendorName": MockDocumentField(value_string="NORTHSTAR\nBUSINESS   SYSTEMS"),
+        "CustomerName": MockDocumentField(value_string="TECHNOVA\nSOLUTIONS"),
+    }
+
+    sales_doc = extract_invoice_from_fields(mock_fields, client_doc_type="SALES")
+    purchase_doc = extract_invoice_from_fields(mock_fields, client_doc_type="PURCHASE")
+
+    assert sales_doc.party_name == "TECHNOVA SOLUTIONS"
+    assert purchase_doc.party_name == "NORTHSTAR BUSINESS SYSTEMS"
+    assert clean_text("  LINE1\n\tLINE2   ") == "LINE1 LINE2"
+
+
+def test_classifier_handles_fenced_json_and_mock_client():
+    from src.classifier import classify_document
+
+    mock_client = type("MockClient", (), {})()
+    mock_resp = type("MockResp", (), {"output_text": '```json\n{"document_type": "EXPENSE"}\n```'})()
+    mock_client.responses = type("MockResponses", (), {"create": staticmethod(lambda **kwargs: mock_resp)})()
+
+    doc = BusinessDocument(
+        transaction_id="EXP-001",
+        document_type="OTHER",
+        party_name="City Power Utility",
+        total_amount=4200.0,
+    )
+    assert classify_document(doc, client=mock_client) == "EXPENSE"
+
+
+def test_agent_context_handles_expenses_net_tax_and_mixed_currencies():
+    docs_payload = [
+        {
+            "id": 1,
+            "transaction_id": "INV-1",
+            "document_type": "SALES",
+            "subtotal": 1000.0,
+            "tax": 180.0,
+            "total_amount": 1180.0,
+            "currency": "INR",
+            "items": [],
+        },
+        {
+            "id": 2,
+            "transaction_id": "EXP-1",
+            "document_type": "EXPENSE",
+            "subtotal": 200.0,
+            "tax": 0.0,
+            "total_amount": 200.0,
+            "currency": "USD",
+            "items": [],
+        },
+    ]
+
+    ctx = build_agent_context(docs_payload)
+    summary = ctx["summary"]
+    assert summary["expenses_count"] == 1
+    assert summary["total_expenses_amount"] == 200.0
+    assert summary["net_tax_payable"] == 180.0
+    assert summary["has_mixed_currencies"] is True
+    assert set(summary["currencies"]) == {"INR", "USD"}
+    assert summary["by_currency"]["INR"]["revenue"] == 1180.0
+    assert summary["by_currency"]["USD"]["expenses"] == 200.0
+    assert len(ctx["expense_invoices"]) == 1
+
+
+def test_stage1_number_date_currency_and_zero_tax_edge_cases():
+    # Negative numbers preserved (and Rs. /- stripped)
+    assert normalize_number("-100.50") == -100.5
+    assert normalize_number("(250.25)") == -250.25
+    assert normalize_number("Rs. 1,500/-") == 1500.0
+
+    # Weekday names with capital T and US MM/DD/YYYY dates
+    assert normalize_date("2026-11-14T10:30:00Z") == "14 November 2026"
+    assert normalize_date("Tuesday, 14 Nov 2026") == "Tuesday, 14 Nov 2026"
+    assert normalize_date("11/25/2026") == "25 November 2026"
+
+    # Explicit zero tax does not fall through to infer shipping/other diffs as tax
+    tax, inferred = extract_tax({"TotalTax": 0.0}, subtotal=100.0, total_amount=115.0)
+    assert tax == 0.0
+    assert inferred is False
+
+    # Arbitrary 3-letter ISO currency codes
+    doc = extract_invoice_from_fields(
+        {
+            "InvoiceId": "CAD-100",
+            "CurrencyCode": "CAD",
+            "SubTotal": 100.0,
+            "InvoiceTotal": 113.0,
+            "Items": [
+                {"Description": "Cloud Node", "Quantity": 2, "UnitPrice": 50.0, "Amount": 999.0}
+            ],
+        },
+        client_doc_type="PURCHASE",
+    )
+    assert doc.currency == "CAD"
+    assert doc.items[0].is_inconsistent is True
+    assert "CAD 100.00" in doc.items[0].inconsistency_note
+
+
+def test_save_document_generates_id_when_missing_and_replaces_empty_items():
+    doc_without_id = BusinessDocument(
+        transaction_id=None,
+        document_type="EXPENSE",
+        party_name="City Electric",
+        total_amount=500.0,
+        items=[InvoiceItem(description="Power", quantity=1, unit_price=500, amount=500)],
+    )
+    saved, is_new = save_document(doc_without_id)
+    assert is_new is True
+    assert saved.transaction_id.startswith("AUTO-")
+    assert saved.created_at is not None
+
+    # Re-upload same tx_id with empty items clears old items
+    updated = BusinessDocument(
+        transaction_id=saved.transaction_id,
+        document_type="EXPENSE",
+        party_name="City Electric Updated",
+        total_amount=500.0,
+        items=[],
+    )
+    saved2, is_new2 = save_document(updated, update_existing=True)
+    assert is_new2 is False
+    assert len(saved2.items) == 0
+
+    from src.database import delete_document, SessionLocal, InvoiceItemDB
+    db_check = SessionLocal()
+    try:
+        assert db_check.query(InvoiceItemDB).filter(InvoiceItemDB.document_id == saved.id).count() == 0
+    finally:
+        db_check.close()
+    assert delete_document(saved.id) is True
+
+
+def test_delete_document_cascades_invoice_items():
+    from src.database import delete_document, SessionLocal, InvoiceItemDB
+
+    doc = BusinessDocument(
+        transaction_id="INV-CASCADE-01",
+        document_type="SALES",
+        party_name="Cascade Client",
+        total_amount=200.0,
+        items=[
+            InvoiceItem(description="Item 1", quantity=1, unit_price=100, amount=100),
+            InvoiceItem(description="Item 2", quantity=1, unit_price=100, amount=100),
+        ],
+    )
+    saved, _ = save_document(doc)
+
+    db = SessionLocal()
+    try:
+        assert db.query(InvoiceItemDB).filter(InvoiceItemDB.document_id == saved.id).count() == 2
+    finally:
+        db.close()
+
+    assert delete_document(saved.id) is True
+
+    db2 = SessionLocal()
+    try:
+        assert db2.query(InvoiceItemDB).filter(InvoiceItemDB.document_id == saved.id).count() == 0
+    finally:
+        db2.close()
+
+
+def test_ask_business_agent_empty_scoping_history_and_prompt_isolation():
+    from src.agent import ask_business_agent
+
+    # Empty DB response
+    assert "No invoices have been uploaded yet" in ask_business_agent("What are my sales?")
+
+    # Seed one document
+    saved, _ = save_document(
+        BusinessDocument(
+            transaction_id="INV-AGENT-01",
+            document_type="SALES",
+            party_name="Acme Buyer",
+            total_amount=5000.0,
+            items=[InvoiceItem(description="Widget", quantity=5, unit_price=1000, amount=5000)],
+        )
+    )
+
+    # Missing document_id
+    assert "could not be found" in ask_business_agent("Details?", document_id=999999)
+
+    captured = {}
+
+    def fake_create(**kwargs):
+        captured.update(kwargs)
+        return type("Resp", (), {"output_text": "Acme Buyer owes 5000."})()
+
+    mock_client = type("MockClient", (), {})()
+    mock_client.responses = type("MockResponses", (), {"create": staticmethod(fake_create)})()
+
+    ans = ask_business_agent(
+        "What did they buy?",
+        document_id=saved.id,
+        client=mock_client,
+        history=[{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}],
+    )
+    assert ans == "Acme Buyer owes 5000."
+    assert "PUR-2026-0872" not in captured["instructions"]
+    assert "<invoice_data_json>" in captured["input"]
+    assert "<conversation_history>" in captured["input"]
+    assert "<user_question>\nWhat did they buy?\n</user_question>" in captured["input"]
+
+
+def test_edge_cases_negative_currency_nan_and_large_context_bounding():
+    # Edge cases in normalize_number
+    assert normalize_number("-₹500.00") == -500.0
+    assert normalize_number("₹-500.00") == -500.0
+    assert normalize_number("- USD 1,250.50") == -1250.5
+    assert normalize_number(float("nan")) is None
+    assert normalize_number(float("inf")) is None
+    assert normalize_number(True) is None
+
+    # Context bounding over 30 documents keeps totals exact while omitting old line items
+    from src.agent import get_all_invoices, MAX_DETAILED_DOCUMENTS
+
+    for idx in range(30):
+        save_document(
+            BusinessDocument(
+                transaction_id=f"BULK-{idx:03d}",
+                document_type="SALES",
+                party_name=f"Buyer {idx}",
+                subtotal=100.0,
+                tax=18.0,
+                total_amount=118.0,
+                items=[InvoiceItem(description=f"Item {idx}", quantity=1, unit_price=100, amount=100)],
+            )
+        )
+
+    bounded = get_all_invoices(max_detailed=MAX_DETAILED_DOCUMENTS)
+    assert len(bounded) == 30
+    assert all("items" in d for d in bounded[:MAX_DETAILED_DOCUMENTS])
+    assert all(d.get("items_omitted_for_brevity") is True for d in bounded[MAX_DETAILED_DOCUMENTS:])
+    ctx = build_agent_context(bounded)
+    assert ctx["summary"]["total_sales_amount"] == round(30 * 118.0, 2)

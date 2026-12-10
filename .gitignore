@@ -17,5 +17,6 @@ data/invoices/*
 
 .vscode/
 .idea/
+.kilo/
 CODEBASE_WALKTHROUGH.txt
 PROJECT_CONTEXT.md
