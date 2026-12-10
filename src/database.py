@@ -1,3 +1,5 @@
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, List, Tuple
 
@@ -9,6 +11,7 @@ from sqlalchemy import (
     Float,
     Boolean,
     ForeignKey,
+    event,
     text,
 )
 from sqlalchemy.orm import declarative_base, sessionmaker, relationship, selectinload
@@ -31,6 +34,17 @@ engine = create_engine(
         "check_same_thread": False
     },
 )
+
+
+@event.listens_for(engine, "connect")
+def _set_sqlite_pragma(dbapi_connection, connection_record):
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA foreign_keys=ON;")
+    cursor.close()
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 SessionLocal = sessionmaker(
@@ -113,6 +127,16 @@ class DocumentDB(Base):
     )
 
     payment_status = Column(
+        String,
+        nullable=True,
+    )
+
+    created_at = Column(
+        String,
+        nullable=True,
+    )
+
+    updated_at = Column(
         String,
         nullable=True,
     )
@@ -200,6 +224,14 @@ def init_db():
             conn.execute(
                 text("ALTER TABLE documents ADD COLUMN is_tax_inferred BOOLEAN DEFAULT 0;")
             )
+        if "created_at" not in doc_columns:
+            conn.execute(
+                text("ALTER TABLE documents ADD COLUMN created_at VARCHAR;")
+            )
+        if "updated_at" not in doc_columns:
+            conn.execute(
+                text("ALTER TABLE documents ADD COLUMN updated_at VARCHAR;")
+            )
 
         cursor = conn.execute(text("PRAGMA table_info(invoice_items);"))
         item_columns = [row[1] for row in cursor.fetchall()]
@@ -217,110 +249,6 @@ def init_db():
             )
         conn.commit()
 
-    # Reconcile existing sample records if they hold outdated placeholder values
-    _reconcile_existing_records()
-
-
-def _reconcile_existing_records():
-    """
-    Safely update existing records if they still hold outdated placeholder data,
-    without deleting any records from the database.
-    """
-    db = SessionLocal()
-    try:
-        # Check SALES invoice INV-2026-1045
-        sales_doc = (
-            db.query(DocumentDB)
-            .filter(DocumentDB.transaction_id == "INV-2026-1045")
-            .first()
-        )
-        if sales_doc and (
-            sales_doc.transaction_date == "01 October 2026"
-            or sales_doc.tax is None
-            or len(sales_doc.items) != 2
-        ):
-            sales_doc.transaction_date = "14 November 2026"
-            sales_doc.due_date = "29 November 2026"
-            sales_doc.subtotal = 130000.0
-            sales_doc.tax = 23400.0
-            sales_doc.total_amount = 153400.0
-            sales_doc.is_tax_inferred = False
-
-            # Replace line items with actual extracted items
-            sales_doc.items.clear()
-            sales_doc.items.append(
-                InvoiceItemDB(
-                    description="Business laptop workstation",
-                    quantity=2.0,
-                    unit_price=50000.0,
-                    amount=100000.0,
-                )
-            )
-            sales_doc.items.append(
-                InvoiceItemDB(
-                    description="Network security appliance",
-                    quantity=1.0,
-                    unit_price=30000.0,
-                    amount=30000.0,
-                )
-            )
-
-        # Check PURCHASE invoice PUR-2026-0872
-        purchase_doc = (
-            db.query(DocumentDB)
-            .filter(DocumentDB.transaction_id == "PUR-2026-0872")
-            .first()
-        )
-        if purchase_doc:
-            needs_update = (
-                purchase_doc.transaction_date == "01 October 2026"
-                or purchase_doc.subtotal == 1285000.0
-                or purchase_doc.tax is None
-                or len(purchase_doc.items) != 2
-                or any(it.amount == 160000.0 for it in purchase_doc.items)
-            )
-            if needs_update:
-                purchase_doc.transaction_date = "14 November 2026"
-                purchase_doc.due_date = "29 November 2026"
-                purchase_doc.subtotal = 285000.0
-                purchase_doc.tax = 51300.0
-                purchase_doc.total_amount = 336300.0
-                purchase_doc.is_tax_inferred = False
-
-                # Replace line items with actual extracted items
-                purchase_doc.items.clear()
-                purchase_doc.items.append(
-                    InvoiceItemDB(
-                        description="Enterprise desktop computer",
-                        quantity=5.0,
-                        unit_price=45000.0,
-                        amount=225000.0,
-                        raw_ocr_amount=225000.0,
-                        is_inconsistent=False,
-                    )
-                )
-                purchase_doc.items.append(
-                    InvoiceItemDB(
-                        description="Managed network switch",
-                        quantity=2.0,
-                        unit_price=30000.0,
-                        amount=60000.0,
-                        raw_ocr_amount=160000.0,
-                        is_inconsistent=True,
-                        inconsistency_note=(
-                            "OCR extracted amount ₹160,000; reconciled to actual invoice value "
-                            "₹60,000 based on quantity (2) × unit price (₹30,000) matching invoice subtotal (₹2,85,000)."
-                        ),
-                    )
-                )
-
-        db.commit()
-    except Exception as e:
-        db.rollback()
-        print(f"Warning during record reconciliation: {e}")
-    finally:
-        db.close()
-
 
 # =========================================================
 # SAVE DOCUMENT
@@ -337,10 +265,17 @@ def save_document(document, update_existing: bool = True) -> Tuple[DocumentDB, b
     db = SessionLocal()
 
     try:
+        tx_id = (getattr(document, "transaction_id", None) or "").strip()
+        if not tx_id:
+            tx_id = f"AUTO-{uuid.uuid4().hex[:12].upper()}"
+
+        doc_type = (getattr(document, "document_type", None) or "OTHER").strip().upper()
+        now_iso = _utc_now_iso()
+
         existing_document = (
             db.query(DocumentDB)
             .filter(
-                DocumentDB.transaction_id == document.transaction_id
+                DocumentDB.transaction_id == tx_id
             )
             .first()
         )
@@ -350,8 +285,8 @@ def save_document(document, update_existing: bool = True) -> Tuple[DocumentDB, b
         # -------------------------------------------------
         if existing_document:
             if update_existing:
-                if document.document_type:
-                    existing_document.document_type = document.document_type
+                if doc_type:
+                    existing_document.document_type = doc_type
                 if document.party_name is not None:
                     existing_document.party_name = document.party_name
                 if document.transaction_date is not None:
@@ -370,9 +305,10 @@ def save_document(document, update_existing: bool = True) -> Tuple[DocumentDB, b
                     existing_document.currency = document.currency
                 if document.payment_status is not None:
                     existing_document.payment_status = document.payment_status
+                existing_document.updated_at = now_iso
 
-                # Update line items if new items are supplied
-                if document.items:
+                # Replace line items to match latest extracted document (including empty list)
+                if getattr(document, "items", None) is not None:
                     existing_document.items.clear()
                     for item in document.items:
                         db_item = InvoiceItemDB(
@@ -396,8 +332,8 @@ def save_document(document, update_existing: bool = True) -> Tuple[DocumentDB, b
         # CREATE NEW DOCUMENT
         # -------------------------------------------------
         db_document = DocumentDB(
-            transaction_id=document.transaction_id,
-            document_type=document.document_type,
+            transaction_id=tx_id,
+            document_type=doc_type,
             party_name=document.party_name,
             transaction_date=document.transaction_date,
             due_date=document.due_date,
@@ -407,6 +343,8 @@ def save_document(document, update_existing: bool = True) -> Tuple[DocumentDB, b
             total_amount=document.total_amount,
             currency=document.currency,
             payment_status=document.payment_status,
+            created_at=now_iso,
+            updated_at=now_iso,
         )
 
         for item in document.items:
@@ -439,15 +377,27 @@ def save_document(document, update_existing: bool = True) -> Tuple[DocumentDB, b
 # GET ALL DOCUMENTS
 # =========================================================
 
-def get_all_documents() -> List[DocumentDB]:
+def get_all_documents(limit: Optional[int] = None, offset: int = 0) -> List[DocumentDB]:
     db = SessionLocal()
     try:
-        return (
+        query = (
             db.query(DocumentDB)
             .options(selectinload(DocumentDB.items))
             .order_by(DocumentDB.id.desc())
-            .all()
         )
+        if offset:
+            query = query.offset(offset)
+        if limit is not None:
+            query = query.limit(limit)
+        return query.all()
+    finally:
+        db.close()
+
+
+def count_documents() -> int:
+    db = SessionLocal()
+    try:
+        return db.query(DocumentDB).count()
     finally:
         db.close()
 
@@ -465,6 +415,74 @@ def get_document_by_id(document_id: int) -> Optional[DocumentDB]:
             .filter(DocumentDB.id == document_id)
             .first()
         )
+    finally:
+        db.close()
+
+
+# =========================================================
+# UPDATE / DELETE DOCUMENT
+# =========================================================
+
+def update_document(document_id: int, updates: dict) -> Optional[DocumentDB]:
+    """Update mutable metadata/financial fields on an existing document."""
+    db = SessionLocal()
+    try:
+        doc = (
+            db.query(DocumentDB)
+            .options(selectinload(DocumentDB.items))
+            .filter(DocumentDB.id == document_id)
+            .first()
+        )
+        if doc is None:
+            return None
+
+        allowed_fields = {
+            "document_type",
+            "party_name",
+            "transaction_date",
+            "due_date",
+            "subtotal",
+            "tax",
+            "is_tax_inferred",
+            "total_amount",
+            "currency",
+            "payment_status",
+        }
+        for key, value in updates.items():
+            if key in allowed_fields:
+                if key == "document_type" and isinstance(value, str):
+                    value = value.strip().upper()
+                setattr(doc, key, value)
+
+        doc.updated_at = _utc_now_iso()
+        db.commit()
+        db.refresh(doc)
+        _ = list(doc.items)
+        return doc
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def delete_document(document_id: int) -> bool:
+    """Delete a document and its cascaded line items by ID."""
+    db = SessionLocal()
+    try:
+        doc = (
+            db.query(DocumentDB)
+            .filter(DocumentDB.id == document_id)
+            .first()
+        )
+        if doc is None:
+            return False
+        db.delete(doc)
+        db.commit()
+        return True
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()
 

@@ -1,3 +1,4 @@
+import math
 import os
 import re
 from datetime import date, datetime
@@ -138,27 +139,29 @@ def get_field_value(field: Any) -> Any:
 
 
 def clean_text(value: Any) -> Optional[str]:
-    """Convert a value to clean text."""
+    """Convert a value to clean single-line text with normalized whitespace."""
     if value is None:
         return None
 
-    text = str(value).strip()
+    text = re.sub(r"\s+", " ", str(value)).strip()
     return text if text else None
 
 
 def normalize_number(value: Any) -> Optional[float]:
-    """Convert numbers, currency values, or strings into float."""
-    if value is None:
+    """Convert numbers, currency values, or strings into finite float."""
+    if value is None or isinstance(value, bool):
         return None
 
     if isinstance(value, (int, float)):
-        return float(value)
+        num = float(value)
+        return num if math.isfinite(num) else None
 
     # Azure currency object
     amount = getattr(value, "amount", None)
     if amount is not None:
         try:
-            return float(amount)
+            num = float(amount)
+            return num if math.isfinite(num) else None
         except (TypeError, ValueError):
             pass
 
@@ -167,17 +170,21 @@ def normalize_number(value: Any) -> Optional[float]:
         for key in ("amount", "value", "value_number", "valueNumber"):
             if key in value and value[key] is not None:
                 try:
-                    return float(value[key])
+                    num = float(value[key])
+                    return num if math.isfinite(num) else None
                 except (TypeError, ValueError):
                     pass
 
     # String number
     if isinstance(value, str):
         cleaned = value.strip()
-        # Remove common currency codes/symbols
+        # Strip Indian "/-" suffix before removing currency symbols, preserving minus signs
+        cleaned = re.sub(r"/-", "", cleaned)
         cleaned = re.sub(r"(?i)\b(inr|rs\.?|usd|eur|gbp)\b", "", cleaned)
-        cleaned = re.sub(r"[₹$€£¥/\\-]", " ", cleaned)
+        cleaned = re.sub(r"[₹$€£¥/\\]", "", cleaned)
         cleaned = cleaned.replace(",", "").strip()
+        # Collapse spaces after a leading sign (e.g. "- 500.00" -> "-500.00")
+        cleaned = re.sub(r"^([+-])\s+", r"\1", cleaned)
 
         # Handle accounting negative format: (100.00)
         is_negative = False
@@ -189,6 +196,8 @@ def normalize_number(value: Any) -> Optional[float]:
         if match:
             try:
                 num = float(match.group(0))
+                if not math.isfinite(num):
+                    return None
                 return -num if is_negative else num
             except (TypeError, ValueError):
                 return None
@@ -217,15 +226,20 @@ def normalize_date(value: Any) -> Optional[str]:
         if not text:
             return None
 
-        # Clean trailing ISO time (e.g. 2026-11-14T00:00:00)
-        if "T" in text:
-            text = text.split("T")[0].strip()
+        # Clean trailing ISO time (e.g. 2026-11-14T00:00:00Z) without breaking weekday names
+        text = re.sub(
+            r"T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$",
+            "",
+            text,
+        ).strip()
 
         date_formats = [
             "%Y-%m-%d",
             "%Y/%m/%d",
             "%d-%m-%Y",
             "%d/%m/%Y",
+            "%m-%d-%Y",
+            "%m/%d/%Y",
             "%d %B %Y",
             "%d %b %Y",
             "%B %d, %Y",
@@ -359,7 +373,23 @@ def extract_tax(
     if component_found and component_sum > 0:
         return round(component_sum, 2), False
 
-    # 4. Infer tax from total_amount - subtotal if both are present
+    # 4. Line-item tax sum (if item-level tax attributes are present)
+    if items:
+        item_tax_values = [
+            getattr(it, "tax", None)
+            for it in items
+            if getattr(it, "tax", None) is not None
+        ]
+        if item_tax_values:
+            item_tax_sum = round(sum(float(t) for t in item_tax_values), 2)
+            if item_tax_sum >= 0:
+                return item_tax_sum, False
+
+    # Explicit zero tax from OCR should not fall through to infer shipping/other diffs as tax
+    if total_tax is not None and total_tax == 0:
+        return 0.0, False
+
+    # 5. Infer tax from total_amount - subtotal if both are present
     if total_amount is not None and subtotal is not None:
         diff = round(total_amount - subtotal, 2)
         if diff > 0:
@@ -394,15 +424,32 @@ def extract_transaction_id(fields: Any) -> Optional[str]:
 # PARTY NAME
 # ============================================================
 
-def extract_party_name(fields: Any) -> Optional[str]:
-    possible_fields = [
-        "VendorName",
-        "CustomerName",
-        "MerchantName",
-        "SupplierName",
-        "BillingAddressRecipient",
-        "ShippingAddressRecipient",
-    ]
+def extract_party_name(fields: Any, document_type: str = "OTHER") -> Optional[str]:
+    """
+    Extract the counterparty name based on document_type:
+    - For SALES invoices, prioritize Customer/Recipient fields over Vendor fields.
+    - For PURCHASE/EXPENSE/OTHER invoices, prioritize Vendor/Supplier fields.
+    """
+    doc_type = (document_type or "OTHER").strip().upper()
+
+    if doc_type == "SALES":
+        possible_fields = [
+            "CustomerName",
+            "BillingAddressRecipient",
+            "ShippingAddressRecipient",
+            "VendorName",
+            "MerchantName",
+            "SupplierName",
+        ]
+    else:
+        possible_fields = [
+            "VendorName",
+            "MerchantName",
+            "SupplierName",
+            "CustomerName",
+            "BillingAddressRecipient",
+            "ShippingAddressRecipient",
+        ]
 
     for field_name in possible_fields:
         field = get_field(fields, field_name)
@@ -502,8 +549,8 @@ def extract_currency_code(fields: Any) -> str:
 
         value = get_field_value(field)
         if isinstance(value, str):
-            val_clean = value.strip()
-            if val_clean in ("INR", "USD", "EUR", "GBP"):
+            val_clean = value.strip().upper()
+            if re.fullmatch(r"[A-Z]{3}", val_clean):
                 return val_clean
 
     return "INR"
@@ -695,9 +742,22 @@ def extract_line_items(fields: Any) -> List[InvoiceItem]:
 # LINE ITEM RECONCILIATION
 # ============================================================
 
+def _currency_symbol(currency: Optional[str]) -> str:
+    code = (currency or "INR").strip().upper()
+    symbols = {
+        "INR": "₹",
+        "USD": "$",
+        "EUR": "€",
+        "GBP": "£",
+        "JPY": "¥",
+    }
+    return symbols.get(code, f"{code} ")
+
+
 def reconcile_line_items(
     items: List[InvoiceItem],
     subtotal: Optional[float] = None,
+    currency: Optional[str] = "INR",
 ) -> List[InvoiceItem]:
     """
     Reconciles each line item's amount with unit pricing, quantity, and invoice subtotal.
@@ -707,6 +767,21 @@ def reconcile_line_items(
     """
     if not items:
         return items
+
+    sym = _currency_symbol(currency)
+    # Snapshot initial amounts so in-place corrections don't skew sum_others for subsequent lines
+    initial_amounts: List[float] = [
+        (
+            it.amount
+            if it.amount is not None
+            else (
+                round(it.quantity * it.unit_price, 2)
+                if (it.quantity is not None and it.unit_price is not None)
+                else 0.0
+            )
+        )
+        for it in items
+    ]
 
     for i, item in enumerate(items):
         raw_amt = item.amount
@@ -732,19 +807,10 @@ def reconcile_line_items(
             else:
                 # Discrepancy between raw OCR amount and quantity * unit_price
                 if subtotal is not None:
-                    # Calculate sum of other items
                     sum_others = round(
                         sum(
-                            (
-                                other.amount
-                                if other.amount is not None
-                                else (
-                                    round(other.quantity * other.unit_price, 2)
-                                    if other.quantity and other.unit_price
-                                    else 0.0
-                                )
-                            )
-                            for j, other in enumerate(items)
+                            amt
+                            for j, amt in enumerate(initial_amounts)
                             if j != i
                         ),
                         2,
@@ -754,13 +820,12 @@ def reconcile_line_items(
 
                     if abs(remainder - calc_amt) < 0.01:
                         # Quantity * price exactly matches the remaining invoice subtotal.
-                        # The raw OCR amount contains an anomaly (e.g. leading digit 1 from | or ₹).
                         item.amount = calc_amt
                         item.is_inconsistent = True
                         item.inconsistency_note = (
-                            f"OCR extracted amount ₹{raw_amt:,.2f}; reconciled to actual invoice value "
-                            f"₹{calc_amt:,.2f} based on quantity ({qty:g}) × unit price (₹{price:,.2f}) "
-                            f"matching invoice subtotal (₹{subtotal:,.2f})."
+                            f"OCR extracted amount {sym}{raw_amt:,.2f}; reconciled to actual invoice value "
+                            f"{sym}{calc_amt:,.2f} based on quantity ({qty:g}) × unit price ({sym}{price:,.2f}) "
+                            f"matching invoice subtotal ({sym}{subtotal:,.2f})."
                         )
                     elif abs(remainder - raw_amt) < 0.01:
                         # The raw amount matches subtotal, but differs from qty * price (e.g. discount)
@@ -768,22 +833,22 @@ def reconcile_line_items(
                         item.is_inconsistent = True
                         diff = round(calc_amt - raw_amt, 2)
                         item.inconsistency_note = (
-                            f"Line item amount ₹{raw_amt:,.2f} matches subtotal, but differs from "
-                            f"quantity ({qty:g}) × unit price (₹{price:,.2f}) by ₹{diff:,.2f} (item discount or adjustment)."
+                            f"Line item amount {sym}{raw_amt:,.2f} matches subtotal, but differs from "
+                            f"quantity ({qty:g}) × unit price ({sym}{price:,.2f}) by {sym}{diff:,.2f} (item discount or adjustment)."
                         )
                     else:
                         item.is_inconsistent = True
                         item.inconsistency_note = (
-                            f"Line item amount ₹{raw_amt:,.2f} is inconsistent with quantity ({qty:g}) × "
-                            f"unit price (₹{price:,.2f}) = ₹{calc_amt:,.2f} and subtotal remainder ₹{remainder:,.2f}."
+                            f"Line item amount {sym}{raw_amt:,.2f} is inconsistent with quantity ({qty:g}) × "
+                            f"unit price ({sym}{price:,.2f}) = {sym}{calc_amt:,.2f} and subtotal remainder {sym}{remainder:,.2f}."
                         )
                         if abs(subtotal - (sum_others + calc_amt)) < abs(subtotal - (sum_others + raw_amt)):
                             item.amount = calc_amt
                 else:
                     item.is_inconsistent = True
                     item.inconsistency_note = (
-                        f"Line item amount ₹{raw_amt:,.2f} differs from quantity ({qty:g}) × "
-                        f"unit price (₹{price:,.2f}) = ₹{calc_amt:,.2f}."
+                        f"Line item amount {sym}{raw_amt:,.2f} differs from quantity ({qty:g}) × "
+                        f"unit price ({sym}{price:,.2f}) = {sym}{calc_amt:,.2f}."
                     )
 
     return items
@@ -796,7 +861,7 @@ def reconcile_line_items(
 def extract_invoice_from_fields(fields: Any, client_doc_type: str = "OTHER") -> BusinessDocument:
     """Build a BusinessDocument model directly from Azure DI fields."""
     transaction_id = extract_transaction_id(fields)
-    party_name = extract_party_name(fields)
+    party_name = extract_party_name(fields, document_type=client_doc_type)
     transaction_date = extract_transaction_date(fields)
     due_date = extract_due_date(fields)
     currency = extract_currency_code(fields)
@@ -817,7 +882,7 @@ def extract_invoice_from_fields(fields: Any, client_doc_type: str = "OTHER") -> 
     )
 
     # Reconcile line items with unit pricing and subtotal
-    items = reconcile_line_items(items, subtotal=subtotal)
+    items = reconcile_line_items(items, subtotal=subtotal, currency=currency)
 
     if subtotal is None and items:
         valid_amounts = [it.amount for it in items if it.amount is not None]
@@ -863,7 +928,7 @@ def extract_invoice_from_fields(fields: Any, client_doc_type: str = "OTHER") -> 
     )
 
 
-def extract_invoice(file_path: str) -> BusinessDocument:
+def extract_invoice(file_path: str, document_type: str = "OTHER") -> BusinessDocument:
     """
     Extract structured invoice information using Azure Document Intelligence.
     """
@@ -882,4 +947,4 @@ def extract_invoice(file_path: str) -> BusinessDocument:
     analyzed_document = result.documents[0]
     fields = analyzed_document.fields
 
-    return extract_invoice_from_fields(fields)
+    return extract_invoice_from_fields(fields, client_doc_type=document_type)
