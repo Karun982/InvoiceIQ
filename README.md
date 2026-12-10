@@ -35,7 +35,6 @@ Ask questions across all uploaded invoices at once or scope to a specific docume
 - **OCR:** Azure AI Document Intelligence (`prebuilt-invoice`)
 - **AI / LLM:** OpenAI SDK + Azure AI Foundry (`gpt-5-mini`)
 - **Frontend:** HTML5, CSS3, Vanilla JavaScript
-- **Testing:** Pytest (`42` isolated tests using temporary SQLite databases and mocked AI clients)
 
 ---
 
@@ -100,7 +99,6 @@ InvoiceIQ/
 │   ├── agent.py                # Multi-invoice conversational AI & context builder
 │   └── models.py               # Pydantic data schemas
 ├── frontend/                   # Web interface (CSS, JS, views)
-├── tests/                      # Isolated Pytest unit & API test suite
 ├── docs/screenshots/           # UI previews
 ├── .env.example
 └── requirements.txt
@@ -128,16 +126,6 @@ InvoiceIQ/
 
 - **`documents`**: `id`, `transaction_id` (unique), `document_type`, `party_name`, `transaction_date`, `due_date`, `subtotal`, `tax`, `is_tax_inferred`, `total_amount`, `currency`, `payment_status`, `created_at`, `updated_at`
 - **`invoice_items`**: `id`, `document_id` (FK → `documents.id`, cascade delete), `description`, `quantity`, `unit_price`, `amount`, `raw_ocr_amount`, `is_inconsistent`, `inconsistency_note`
-
----
-
-## Testing
-
-All tests run against isolated temporary SQLite databases with mocked Azure/OpenAI calls—no cloud credentials required and your local `invoiceiq.db` is never modified:
-
-```bash
-PYTHONPATH=. .venv/bin/pytest tests/ -v
-```
 
 ---
 
