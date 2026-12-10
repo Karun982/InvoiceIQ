@@ -1,90 +1,165 @@
+import hmac
+import logging
 import os
-import shutil
 import tempfile
-
-from typing import Optional
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import List, Literal, Optional
 
 from fastapi import (
+    Depends,
     FastAPI,
-    UploadFile,
     File,
     Form,
+    Header,
     HTTPException,
+    Query,
+    UploadFile,
 )
-
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-
-from pydantic import BaseModel
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
 from src.agent import ask_business_agent
-
-from src.invoice_processor import extract_invoice
-
-from src.classifier import classify_document
-
-from src.database import (
-    init_db,
-    save_document,
-    get_all_documents,
-    get_document_by_id,
-    reset_database,
-)
-
 from src.analytics import (
-    calculate_revenue,
-    calculate_purchases,
+    calculate_currency_breakdown,
+    calculate_estimated_profit,
     calculate_expenses,
     calculate_net_balance,
-    calculate_estimated_profit,
-    calculate_sales_tax,
-    calculate_purchase_tax,
-    calculate_total_tax,
-    calculate_sales_subtotal,
+    calculate_net_tax,
     calculate_purchase_subtotal,
+    calculate_purchase_tax,
+    calculate_purchases,
+    calculate_revenue,
+    calculate_sales_subtotal,
+    calculate_sales_tax,
+    calculate_total_tax,
 )
+from src.classifier import classify_document
+from src.database import (
+    count_documents,
+    delete_document,
+    get_all_documents,
+    get_document_by_id,
+    init_db,
+    reset_database,
+    save_document,
+    update_document,
+)
+from src.invoice_processor import extract_invoice
+
+logger = logging.getLogger(__name__)
+
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(10 * 1024 * 1024)))
+UPLOAD_CHUNK_SIZE = 1024 * 1024
+ALLOWED_DOCUMENT_TYPES = {"SALES", "PURCHASE", "EXPENSE", "OTHER"}
+
+
+def _get_cors_origins() -> List[str]:
+    raw = os.getenv(
+        "CORS_ORIGINS",
+        "http://127.0.0.1:5500,http://localhost:5500",
+    )
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return origins or ["http://127.0.0.1:5500", "http://localhost:5500"]
+
+
+def verify_api_key(
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+) -> None:
+    expected = os.getenv("INVOICEIQ_API_KEY")
+    if expected and (not x_api_key or not hmac.compare_digest(x_api_key, expected)):
+        raise HTTPException(status_code=401, detail="Invalid or missing API key.")
+
+
+def verify_admin_key(
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+) -> None:
+    expected = os.getenv("ADMIN_API_KEY") or os.getenv("INVOICEIQ_API_KEY")
+    if expected and (not x_api_key or not hmac.compare_digest(x_api_key, expected)):
+        raise HTTPException(status_code=401, detail="Invalid or missing admin API key.")
+
+
+def _validate_magic_bytes(extension: str, header: bytes) -> bool:
+    if extension == ".pdf":
+        return header.startswith(b"%PDF-")
+    if extension == ".png":
+        return header.startswith(b"\x89PNG\r\n\x1a\n")
+    if extension in {".jpg", ".jpeg"}:
+        return header.startswith(b"\xff\xd8\xff")
+    return False
+
+
+def _serialize_document_summary(doc) -> dict:
+    return {
+        "id": doc.id,
+        "transaction_id": doc.transaction_id,
+        "document_type": doc.document_type,
+        "party_name": doc.party_name,
+        "transaction_date": doc.transaction_date,
+        "due_date": doc.due_date,
+        "subtotal": doc.subtotal,
+        "tax": doc.tax,
+        "is_tax_inferred": getattr(doc, "is_tax_inferred", False),
+        "total_amount": doc.total_amount,
+        "currency": doc.currency,
+        "payment_status": doc.payment_status,
+        "created_at": getattr(doc, "created_at", None),
+        "updated_at": getattr(doc, "updated_at", None),
+    }
+
+
+def _serialize_document_detail(doc) -> dict:
+    data = _serialize_document_summary(doc)
+    data["items"] = [
+        {
+            "id": item.id,
+            "description": item.description,
+            "quantity": item.quantity,
+            "unit_price": item.unit_price,
+            "amount": item.amount,
+            "raw_ocr_amount": getattr(item, "raw_ocr_amount", None),
+            "is_inconsistent": getattr(item, "is_inconsistent", False),
+            "inconsistency_note": getattr(item, "inconsistency_note", None),
+        }
+        for item in doc.items
+    ]
+    return data
 
 
 # =========================================================
-# FASTAPI APP
+# FASTAPI APP & LIFESPAN
 # =========================================================
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    yield
+
 
 app = FastAPI(
     title="InvoiceIQ API",
-    description=(
-        "AI-powered invoice processing "
-        "and business analytics API"
-    ),
+    description="AI-powered invoice processing and business analytics API",
     version="1.0.0",
+    lifespan=lifespan,
 )
-
-
-# =========================================================
-# CORS
-# =========================================================
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://127.0.0.1:5500",
-        "http://localhost:5500",
-    ],
+    allow_origins=_get_cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-
-# =========================================================
-# STARTUP
-# =========================================================
-
-@app.on_event("startup")
-def startup():
-    init_db()
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+if FRONTEND_DIR.is_dir():
+    app.mount("/ui", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="ui")
 
 
 # =========================================================
-# ROOT
+# ROOT & HEALTH
 # =========================================================
 
 @app.get("/")
@@ -94,10 +169,6 @@ def root():
         "status": "online",
     }
 
-
-# =========================================================
-# HEALTH
-# =========================================================
 
 @app.get("/api/health")
 def health():
@@ -111,237 +182,188 @@ def health():
 # DOCUMENT UPLOAD
 # =========================================================
 
-@app.post("/api/documents/upload")
+@app.post("/api/documents/upload", dependencies=[Depends(verify_api_key)])
 async def upload_document(
     file: UploadFile = File(...),
     document_type: Optional[str] = Form(None),
 ):
+    if not file.filename:
+        raise HTTPException(
+            status_code=400,
+            detail="A filename is required.",
+        )
 
-    allowed_extensions = {
-        ".pdf",
-        ".png",
-        ".jpg",
-        ".jpeg",
-    }
-
-    extension = os.path.splitext(
-        file.filename
-    )[1].lower()
+    allowed_extensions = {".pdf", ".png", ".jpg", ".jpeg"}
+    extension = os.path.splitext(file.filename)[1].lower()
 
     if extension not in allowed_extensions:
         raise HTTPException(
             status_code=400,
-            detail=(
-                "Only PDF, PNG, JPG, "
-                "and JPEG files are supported."
-            ),
+            detail="Only PDF, PNG, JPG, and JPEG files are supported.",
         )
 
     temp_path = None
 
     try:
+        total_bytes = 0
+        header_bytes = b""
 
-        # -------------------------------------------------
-        # CREATE TEMPORARY FILE
-        # -------------------------------------------------
+        with tempfile.NamedTemporaryFile(delete=False, suffix=extension) as temp_file:
+            temp_path = temp_file.name
+            while True:
+                chunk = await file.read(UPLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                if not header_bytes:
+                    header_bytes = chunk[:16]
+                total_bytes += len(chunk)
+                if total_bytes > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File exceeds maximum allowed size of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.",
+                    )
+                temp_file.write(chunk)
 
-        with tempfile.NamedTemporaryFile(
-            delete=False,
-            suffix=extension,
-        ) as temp_file:
-
-            shutil.copyfileobj(
-                file.file,
-                temp_file
+        if total_bytes == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded file is empty.",
             )
 
-            temp_path = temp_file.name
+        if not _validate_magic_bytes(extension, header_bytes):
+            raise HTTPException(
+                status_code=400,
+                detail="File content does not match its declared extension.",
+            )
 
-        # -------------------------------------------------
-        # STEP 1
-        # AZURE DOCUMENT INTELLIGENCE
-        # -------------------------------------------------
+        user_type = (document_type or "").strip().upper()
+        initial_type = user_type if user_type in ALLOWED_DOCUMENT_TYPES else "OTHER"
 
-        document = extract_invoice(
-            temp_path
+        document = await run_in_threadpool(
+            extract_invoice,
+            temp_path,
+            document_type=initial_type,
         )
 
-        # -------------------------------------------------
-        # STEP 2
-        # SET OR CLASSIFY DOCUMENT TYPE
-        # -------------------------------------------------
-
-        allowed_types = {"SALES", "PURCHASE"}
-        user_type = (document_type or "").strip().upper()
-
-        if user_type in allowed_types:
+        if user_type in ALLOWED_DOCUMENT_TYPES:
             document.document_type = user_type
         else:
             try:
-                document.document_type = (
-                    classify_document(document)
+                document.document_type = await run_in_threadpool(
+                    classify_document,
+                    document,
                 )
-            except Exception as e:
-                print(f"Classification fallback to OTHER: {e}")
+            except Exception as exc:
+                logger.warning("Classification fallback to OTHER: %s", exc)
                 document.document_type = "OTHER"
 
-        # -------------------------------------------------
-        # STEP 3
-        # SAVE TO SQLITE (UPDATING IF ALREADY PRESENT)
-        # -------------------------------------------------
-
-        saved_document, is_new = (
-            save_document(document, update_existing=True)
+        saved_document, is_new = await run_in_threadpool(
+            save_document,
+            document,
+            True,
         )
-
-        # -------------------------------------------------
-        # RESPONSE
-        # -------------------------------------------------
 
         return {
             "success": True,
-
             "message": (
-                "Document processed "
-                "and saved successfully."
+                "Document processed and saved successfully."
                 if is_new
-                else
-                "Document already exists "
-                "in the database."
+                else "Document already exists; existing record updated."
             ),
-
             "duplicate": not is_new,
-
-            "document": {
-                "id": saved_document.id,
-                "transaction_id":
-                    saved_document.transaction_id,
-                "document_type":
-                    saved_document.document_type,
-                "party_name":
-                    saved_document.party_name,
-                "transaction_date":
-                    saved_document.transaction_date,
-                "due_date":
-                    saved_document.due_date,
-                "subtotal":
-                    saved_document.subtotal,
-                "tax":
-                    saved_document.tax,
-                "is_tax_inferred":
-                    getattr(saved_document, "is_tax_inferred", False),
-                "total_amount":
-                    saved_document.total_amount,
-                "currency":
-                    saved_document.currency,
-                "payment_status":
-                    saved_document.payment_status,
-            },
+            "document": _serialize_document_summary(saved_document),
         }
 
-    except Exception as e:
+    except HTTPException:
+        raise
 
+    except ValueError as exc:
+        logger.warning("Invoice extraction rejected document: %s", exc)
+        raise HTTPException(
+            status_code=422,
+            detail="Could not extract structured invoice data from this document.",
+        )
+
+    except Exception:
+        logger.exception("Unexpected error during document upload")
         raise HTTPException(
             status_code=500,
-            detail=(
-                f"Document processing failed: {str(e)}"
-            ),
+            detail="Document processing failed due to an internal error.",
         )
 
     finally:
-
-        if (
-            temp_path
-            and os.path.exists(temp_path)
-        ):
+        if temp_path and os.path.exists(temp_path):
             os.remove(temp_path)
 
 
 # =========================================================
-# GET ALL DOCUMENTS
+# DOCUMENTS CRUD
 # =========================================================
 
-@app.get("/api/documents")
-def get_documents():
-
-    documents = get_all_documents()
+@app.get("/api/documents", dependencies=[Depends(verify_api_key)])
+def get_documents(
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+):
+    documents = get_all_documents(limit=limit, offset=offset)
+    total = count_documents()
 
     return {
         "success": True,
-
-        "documents": [
-            {
-                "id": doc.id,
-                "transaction_id":
-                    doc.transaction_id,
-                "document_type":
-                    doc.document_type,
-                "party_name":
-                    doc.party_name,
-                "transaction_date":
-                    doc.transaction_date,
-                "due_date":
-                    doc.due_date,
-                "subtotal":
-                    doc.subtotal,
-                "tax":
-                    doc.tax,
-                "is_tax_inferred":
-                    getattr(doc, "is_tax_inferred", False),
-                "total_amount":
-                    doc.total_amount,
-                "currency":
-                    doc.currency,
-                "payment_status":
-                    doc.payment_status,
-            }
-            for doc in documents
-        ],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "documents": [_serialize_document_summary(doc) for doc in documents],
     }
 
 
-# =========================================================
-# GET SINGLE DOCUMENT
-# =========================================================
-
-@app.get("/api/documents/{document_id}")
+@app.get("/api/documents/{document_id}", dependencies=[Depends(verify_api_key)])
 def get_document_details(document_id: int):
-
     document = get_document_by_id(document_id)
-
     if document is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Document not found",
-        )
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    return _serialize_document_detail(document)
+
+
+class DocumentUpdateRequest(BaseModel):
+    document_type: Optional[Literal["SALES", "PURCHASE", "EXPENSE", "OTHER"]] = None
+    party_name: Optional[str] = None
+    transaction_date: Optional[str] = None
+    due_date: Optional[str] = None
+    subtotal: Optional[float] = None
+    tax: Optional[float] = None
+    is_tax_inferred: Optional[bool] = None
+    total_amount: Optional[float] = None
+    currency: Optional[str] = None
+    payment_status: Optional[str] = None
+
+
+@app.patch("/api/documents/{document_id}", dependencies=[Depends(verify_api_key)])
+def patch_document(document_id: int, payload: DocumentUpdateRequest):
+    updates = payload.model_dump(exclude_unset=True)
+    if not updates:
+        raise HTTPException(status_code=400, detail="No fields supplied to update.")
+
+    updated = update_document(document_id, updates)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Document not found")
 
     return {
-        "id": document.id,
-        "transaction_id": document.transaction_id,
-        "document_type": document.document_type,
-        "party_name": document.party_name,
-        "transaction_date": document.transaction_date,
-        "due_date": document.due_date,
-        "subtotal": document.subtotal,
-        "tax": document.tax,
-        "is_tax_inferred": getattr(document, "is_tax_inferred", False),
-        "total_amount": document.total_amount,
-        "currency": document.currency,
-        "payment_status": document.payment_status,
+        "success": True,
+        "document": _serialize_document_detail(updated),
+    }
 
-        "items": [
-            {
-                "id": item.id,
-                "description": item.description,
-                "quantity": item.quantity,
-                "unit_price": item.unit_price,
-                "amount": item.amount,
-                "raw_ocr_amount": getattr(item, "raw_ocr_amount", None),
-                "is_inconsistent": getattr(item, "is_inconsistent", False),
-                "inconsistency_note": getattr(item, "inconsistency_note", None),
-            }
-            for item in document.items
-        ],
+
+@app.delete("/api/documents/{document_id}", dependencies=[Depends(verify_api_key)])
+def remove_document(document_id: int):
+    deleted = delete_document(document_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    return {
+        "success": True,
+        "message": "Document deleted successfully.",
     }
 
 
@@ -349,14 +371,14 @@ def get_document_details(document_id: int):
 # ANALYTICS
 # =========================================================
 
-@app.get("/api/analytics/summary")
+@app.get("/api/analytics/summary", dependencies=[Depends(verify_api_key)])
 def analytics_summary():
-
     documents = get_all_documents()
+    by_currency = calculate_currency_breakdown(documents)
+    currencies = list(by_currency.keys())
 
     return {
         "success": True,
-
         "revenue": calculate_revenue(documents),
         "purchases": calculate_purchases(documents),
         "expenses": calculate_expenses(documents),
@@ -367,7 +389,11 @@ def analytics_summary():
         "sales_tax": calculate_sales_tax(documents),
         "purchase_tax": calculate_purchase_tax(documents),
         "total_tax": calculate_total_tax(documents),
+        "net_tax": calculate_net_tax(documents),
         "document_count": len(documents),
+        "currencies": currencies,
+        "has_mixed_currencies": len(currencies) > 1,
+        "by_currency": by_currency,
     }
 
 
@@ -375,24 +401,19 @@ def analytics_summary():
 # RESET DEMO DATA
 # =========================================================
 
-@app.post("/api/reset")
+@app.post("/api/reset", dependencies=[Depends(verify_admin_key)])
 def reset_demo_data():
-
     try:
-
         reset_database()
-
         return {
             "success": True,
-            "message":
-                "All demo data has been reset successfully.",
+            "message": "All demo data has been reset successfully.",
         }
-
-    except Exception as e:
-
+    except Exception:
+        logger.exception("Database reset failed")
         raise HTTPException(
             status_code=500,
-            detail=f"Database reset failed: {str(e)}",
+            detail="Database reset failed due to an internal error.",
         )
 
 
@@ -400,13 +421,23 @@ def reset_demo_data():
 # AI INVOICE CHAT
 # =========================================================
 
+class ChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., min_length=1, max_length=8000)
+
+
 class ChatRequest(BaseModel):
-    message: str
+    message: str = Field(..., min_length=1, max_length=8000)
     document_id: Optional[int] = None
+    history: Optional[List[ChatMessage]] = None
 
 
-@app.post("/api/chat")
+@app.post("/api/chat", dependencies=[Depends(verify_api_key)])
 def chat(request: ChatRequest):
+    question = request.message.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+
     try:
         if request.document_id is not None:
             document = get_document_by_id(request.document_id)
@@ -416,9 +447,16 @@ def chat(request: ChatRequest):
                     detail="Selected invoice not found.",
                 )
 
+        history_payload = (
+            [turn.model_dump() for turn in request.history]
+            if request.history
+            else None
+        )
+
         answer = ask_business_agent(
-            request.message,
-            request.document_id,
+            question,
+            document_id=request.document_id,
+            history=history_payload,
         )
 
         return {
@@ -429,8 +467,9 @@ def chat(request: ChatRequest):
     except HTTPException:
         raise
 
-    except Exception as e:
+    except Exception:
+        logger.exception("Chat processing failed")
         raise HTTPException(
             status_code=500,
-            detail=f"Chat processing failed: {str(e)}",
+            detail="Chat processing failed due to an internal error.",
         )
