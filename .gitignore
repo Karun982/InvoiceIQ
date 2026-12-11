@@ -21,4 +21,4 @@ data/invoices/*
 CODEBASE_WALKTHROUGH.txt
 PROJECT_CONTEXT.md
 
-.tests/
+.tests/tests/
