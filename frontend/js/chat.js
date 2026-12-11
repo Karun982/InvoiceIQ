@@ -11,9 +11,17 @@ const messages = document.getElementById("messages");
 
 function getSessionHeaders(extraHeaders) {
   const headers = Object.assign({}, extraHeaders || {});
+  let sessionId = null;
   if (typeof window.getInvoiceIQSessionId === "function") {
-    headers["X-Session-Id"] = window.getInvoiceIQSessionId();
+    sessionId = window.getInvoiceIQSessionId();
+  } else {
+    sessionId = localStorage.getItem("invoiceiq-session-id");
+    if (!sessionId) {
+      sessionId = "sess-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+      localStorage.setItem("invoiceiq-session-id", sessionId);
+    }
   }
+  headers["X-Session-Id"] = sessionId;
   return headers;
 }
 const contextEl = document.getElementById("invoice-context");
@@ -406,8 +414,10 @@ if (clearInvoicesBtn) {
       messages.innerHTML = "";
       renderEmptyState();
       addMessage("All uploaded invoices for your session have been cleared. Upload new documents anytime.", "ai");
+      window.alert("Invoices cleared.");
     } catch (e) {
       addMessage(`Could not clear invoices: ${e.message}`, "ai");
+      window.alert(`Could not clear invoices: ${e.message}`);
     } finally {
       clearInvoicesBtn.disabled = false;
     }
