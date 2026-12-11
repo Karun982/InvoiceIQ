@@ -1,3 +1,4 @@
+import logging
 import math
 import os
 import re
@@ -8,7 +9,9 @@ from dotenv import load_dotenv
 from azure.ai.documentintelligence import DocumentIntelligenceClient
 from azure.core.credentials import AzureKeyCredential
 
-from src.models import BusinessDocument, InvoiceItem
+from src.models import BusinessDocument, InvoiceItem, TaxBreakdownItem, collapse_whitespace
+
+logger = logging.getLogger(__name__)
 
 
 # ============================================================
@@ -398,6 +401,116 @@ def extract_tax(
     return None, False
 
 
+def _normalize_tax_type(raw_label: Optional[str]) -> str:
+    """Normalize an extracted tax label to CGST, SGST, IGST, or OTHER."""
+    if not raw_label:
+        return "OTHER"
+    upper = raw_label.upper()
+    if "CGST" in upper:
+        return "CGST"
+    if "SGST" in upper:
+        return "SGST"
+    if "IGST" in upper:
+        return "IGST"
+    return "OTHER"
+
+
+def _extract_rate_from_text(text: Optional[str]) -> Optional[float]:
+    if not text:
+        return None
+    match = re.search(r"(\d+(?:\.\d+)?)\s*%", str(text))
+    if match:
+        try:
+            return float(match.group(1))
+        except ValueError:
+            return None
+    return None
+
+
+def extract_tax_breakdown(
+    fields: Any,
+    is_tax_inferred: bool = False,
+) -> List[TaxBreakdownItem]:
+    """
+    Extract itemized tax breakdown (CGST, SGST, IGST, OTHER) from Azure TaxItems
+    or top-level component fields. Returns [] when tax is inferred.
+    """
+    if is_tax_inferred:
+        return []
+
+    breakdown: List[TaxBreakdownItem] = []
+
+    tax_items_field = get_field(fields, "TaxItems") or get_field(fields, "tax_items")
+    if tax_items_field:
+        raw_tax_items = getattr(tax_items_field, "value_array", None)
+        if raw_tax_items is None:
+            if isinstance(tax_items_field, (list, tuple)):
+                raw_tax_items = tax_items_field
+            else:
+                raw_tax_items = get_field_value(tax_items_field)
+        if isinstance(raw_tax_items, list):
+            for t_item in raw_tax_items:
+                t_obj = getattr(t_item, "value_object", None)
+                if t_obj is None and isinstance(t_item, dict):
+                    t_obj = t_item.get("value_object") or t_item.get("valueObject") or t_item
+                if not t_obj:
+                    continue
+
+                amount_field = get_object_field(
+                    t_obj,
+                    ["Amount", "amount", "TaxAmount", "tax_amount"],
+                )
+                amt = normalize_number(get_field_value(amount_field))
+                if amt is None or amt <= 0:
+                    continue
+
+                rate_field = get_object_field(
+                    t_obj,
+                    ["Rate", "rate", "TaxRate", "tax_rate"],
+                )
+                rate = normalize_number(get_field_value(rate_field))
+
+                type_field = get_object_field(
+                    t_obj,
+                    ["TaxType", "tax_type", "Type", "type", "Category", "category", "Description", "description", "Name", "name"],
+                )
+                raw_label = clean_text(get_field_value(type_field))
+                if not raw_label:
+                    raw_label = clean_text(getattr(t_item, "content", None))
+                if not raw_label and isinstance(t_item, dict):
+                    raw_label = clean_text(t_item.get("content"))
+
+                if rate is None:
+                    rate = _extract_rate_from_text(raw_label)
+
+                breakdown.append(
+                    TaxBreakdownItem(
+                        tax_type=_normalize_tax_type(raw_label),
+                        rate=rate,
+                        amount=round(amt, 2),
+                    )
+                )
+
+    if breakdown:
+        return breakdown
+
+    # Fallback to top-level CGST/SGST/IGST fields if TaxItems array was absent
+    for comp_name in ("CGST", "SGST", "IGST", "GST"):
+        comp_field = get_field(fields, comp_name)
+        if comp_field is not None:
+            amt = normalize_number(get_field_value(comp_field))
+            if amt is not None and amt > 0:
+                breakdown.append(
+                    TaxBreakdownItem(
+                        tax_type=comp_name if comp_name in {"CGST", "SGST", "IGST"} else "OTHER",
+                        rate=None,
+                        amount=round(amt, 2),
+                    )
+                )
+
+    return breakdown
+
+
 # ============================================================
 # TRANSACTION ID
 # ============================================================
@@ -432,6 +545,19 @@ def extract_party_name(fields: Any, document_type: str = "OTHER") -> Optional[st
     """
     doc_type = (document_type or "OTHER").strip().upper()
 
+    candidate_fields = [
+        "CustomerName",
+        "BillingAddressRecipient",
+        "ShippingAddressRecipient",
+        "VendorName",
+        "MerchantName",
+        "SupplierName",
+    ]
+    raw_candidates = {
+        field_name: get_field_value(get_field(fields, field_name))
+        for field_name in candidate_fields
+    }
+
     if doc_type == "SALES":
         possible_fields = [
             "CustomerName",
@@ -452,11 +578,23 @@ def extract_party_name(fields: Any, document_type: str = "OTHER") -> Optional[st
         ]
 
     for field_name in possible_fields:
-        field = get_field(fields, field_name)
-        value = clean_text(get_field_value(field))
+        value = collapse_whitespace(raw_candidates.get(field_name))
         if value:
+            logger.debug(
+                "Party name routing: doc_type=%s chosen=%r from_field=%s reason='first non-empty in %s priority' raw_fields=%s",
+                doc_type,
+                value,
+                field_name,
+                doc_type,
+                raw_candidates,
+            )
             return value
 
+    logger.debug(
+        "Party name routing: doc_type=%s chosen=None reason='all candidate fields empty' raw_fields=%s",
+        doc_type,
+        raw_candidates,
+    )
     return None
 
 
@@ -506,17 +644,74 @@ def extract_due_date(fields: Any) -> Optional[str]:
 # PAYMENT STATUS
 # ============================================================
 
-def extract_payment_status(fields: Any) -> Optional[str]:
-    possible_fields = [
-        "PaymentStatus",
-        "PaymentTerms",
-    ]
+ALLOWED_PAYMENT_STATUSES = {"PAID", "UNPAID", "PARTIAL", "OVERDUE", "UNKNOWN"}
 
-    for field_name in possible_fields:
-        field = get_field(fields, field_name)
-        value = clean_text(get_field_value(field))
-        if value:
-            return value
+
+def normalize_payment_status(raw_value: Optional[str]) -> Optional[str]:
+    """Normalize a payment status string to PAID, UNPAID, PARTIAL, OVERDUE, or UNKNOWN."""
+    cleaned = collapse_whitespace(raw_value)
+    if not cleaned:
+        return None
+    lower = cleaned.lower()
+    if lower in {"partially paid", "partial", "part paid", "part-paid"}:
+        return "PARTIAL"
+    if lower in {"unpaid", "not paid", "pending", "due", "open"}:
+        return "UNPAID"
+    if lower in {"overdue", "past due"}:
+        return "OVERDUE"
+    if lower in {"paid", "settled"}:
+        return "PAID"
+    if lower == "unknown":
+        return "UNKNOWN"
+    return None
+
+
+def extract_payment_status(
+    fields: Any,
+    raw_text: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Extract and normalize payment status from PaymentStatus field or full OCR text.
+    Returns None if not explicitly stated (never infers from due date).
+    """
+    field = get_field(fields, "PaymentStatus")
+    if field is not None:
+        normalized = normalize_payment_status(get_field_value(field))
+        if normalized:
+            return normalized
+
+    if not raw_text:
+        return None
+
+    # 1. Explicit status labels: e.g. "Payment Status: Unpaid", "Status: Partially Paid"
+    label_match = re.search(
+        r"\b(?:payment\s*status|status)\s*[:\-]\s*"
+        r"(partially\s+paid|part[\s\-]?paid|unpaid|not\s+paid|pending|overdue|past\s+due|paid|partial|unknown)\b",
+        raw_text,
+        flags=re.IGNORECASE,
+    )
+    if label_match:
+        normalized = normalize_payment_status(label_match.group(1))
+        if normalized:
+            return normalized
+
+    # 2. Zero amount/balance due: e.g. "Amount Due: 0", "Balance Due: ₹0.00"
+    zero_due_match = re.search(
+        r"\b(?:amount\s*due|balance\s*due)\s*[:\-]?\s*(?:[₹$€£¥]|inr|rs\.?|usd|eur|gbp)?\s*0+(?:\.0+)?(?:\s|$|[^\d.])",
+        raw_text,
+        flags=re.IGNORECASE,
+    )
+    if zero_due_match:
+        return "PAID"
+
+    # 3. Standalone "PAID" stamp (excluding "Amount Paid", "Partially Paid", "Not Paid", etc.)
+    excluded_prev_words = {"partially", "part", "not", "amount", "total", "balance", "tax", "gst"}
+    for match in re.finditer(r"\bPAID\b", raw_text, flags=re.IGNORECASE):
+        prefix = raw_text[:match.start()].rstrip()
+        prev_word_match = re.search(r"([A-Za-z]+)\s*$", prefix)
+        prev_word = prev_word_match.group(1).lower() if prev_word_match else ""
+        if prev_word not in excluded_prev_words:
+            return "PAID"
 
     return None
 
@@ -858,14 +1053,18 @@ def reconcile_line_items(
 # MAIN EXTRACTION FUNCTION
 # ============================================================
 
-def extract_invoice_from_fields(fields: Any, client_doc_type: str = "OTHER") -> BusinessDocument:
+def extract_invoice_from_fields(
+    fields: Any,
+    client_doc_type: str = "OTHER",
+    raw_text: Optional[str] = None,
+) -> BusinessDocument:
     """Build a BusinessDocument model directly from Azure DI fields."""
     transaction_id = extract_transaction_id(fields)
-    party_name = extract_party_name(fields, document_type=client_doc_type)
+    party_name = collapse_whitespace(extract_party_name(fields, document_type=client_doc_type))
     transaction_date = extract_transaction_date(fields)
     due_date = extract_due_date(fields)
     currency = extract_currency_code(fields)
-    payment_status = extract_payment_status(fields)
+    payment_status = extract_payment_status(fields, raw_text=raw_text)
 
     # Line items (raw extracted)
     items = extract_line_items(fields)
@@ -907,6 +1106,7 @@ def extract_invoice_from_fields(fields: Any, client_doc_type: str = "OTHER") -> 
         total_amount=total_amount,
         items=items,
     )
+    tax_breakdown = extract_tax_breakdown(fields, is_tax_inferred=is_tax_inferred)
 
     # If total_amount is missing but subtotal and tax are known:
     if total_amount is None and subtotal is not None:
@@ -921,6 +1121,7 @@ def extract_invoice_from_fields(fields: Any, client_doc_type: str = "OTHER") -> 
         subtotal=subtotal,
         tax=tax,
         is_tax_inferred=is_tax_inferred,
+        tax_breakdown=tax_breakdown,
         total_amount=total_amount,
         currency=currency,
         payment_status=payment_status,
@@ -946,5 +1147,10 @@ def extract_invoice(file_path: str, document_type: str = "OTHER") -> BusinessDoc
 
     analyzed_document = result.documents[0]
     fields = analyzed_document.fields
+    raw_text = getattr(result, "content", None)
 
-    return extract_invoice_from_fields(fields, client_doc_type=document_type)
+    return extract_invoice_from_fields(
+        fields,
+        client_doc_type=document_type,
+        raw_text=raw_text,
+    )

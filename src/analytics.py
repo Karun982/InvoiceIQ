@@ -126,6 +126,40 @@ def calculate_net_tax(documents: List[Any]) -> float:
     )
 
 
+def calculate_tax_breakdown(documents: List[Any]) -> Dict[str, Dict[str, float]]:
+    """
+    Aggregate itemized tax breakdown by tax_type (CGST, SGST, IGST, OTHER),
+    split into collected_on_sales, paid_on_purchases, and total_by_type.
+    """
+    collected_on_sales: Dict[str, float] = defaultdict(float)
+    paid_on_purchases: Dict[str, float] = defaultdict(float)
+    total_by_type: Dict[str, float] = defaultdict(float)
+
+    for doc in documents:
+        doc_type = _doc_type(doc)
+        items = getattr(doc, "tax_breakdown", None) or []
+        for entry in items:
+            if isinstance(entry, dict):
+                tax_type = (entry.get("tax_type") or "OTHER").upper()
+                amount = entry.get("amount") or 0.0
+            else:
+                tax_type = (getattr(entry, "tax_type", None) or "OTHER").upper()
+                amount = getattr(entry, "amount", None) or 0.0
+
+            amt = float(amount)
+            total_by_type[tax_type] += amt
+            if doc_type == "SALES":
+                collected_on_sales[tax_type] += amt
+            elif doc_type == "PURCHASE":
+                paid_on_purchases[tax_type] += amt
+
+    return {
+        "collected_on_sales": {k: round(v, 2) for k, v in sorted(collected_on_sales.items())},
+        "paid_on_purchases": {k: round(v, 2) for k, v in sorted(paid_on_purchases.items())},
+        "total_by_type": {k: round(v, 2) for k, v in sorted(total_by_type.items())},
+    }
+
+
 def calculate_currency_breakdown(documents: List[Any]) -> Dict[str, Dict[str, Any]]:
     """Group financial summary metrics by invoice currency."""
     grouped: Dict[str, List[Any]] = defaultdict(list)
@@ -147,5 +181,6 @@ def calculate_currency_breakdown(documents: List[Any]) -> Dict[str, Dict[str, An
             "purchase_tax": calculate_purchase_tax(docs),
             "total_tax": calculate_total_tax(docs),
             "net_tax": calculate_net_tax(docs),
+            "tax_breakdown": calculate_tax_breakdown(docs),
         }
     return breakdown

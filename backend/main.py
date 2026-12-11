@@ -35,7 +35,9 @@ from src.analytics import (
     calculate_sales_subtotal,
     calculate_sales_tax,
     calculate_total_tax,
+    calculate_tax_breakdown,
 )
+from src.models import collapse_whitespace
 from src.classifier import classify_document
 from src.database import (
     count_documents,
@@ -124,6 +126,15 @@ def _serialize_document_detail(doc) -> dict:
             "inconsistency_note": getattr(item, "inconsistency_note", None),
         }
         for item in doc.items
+    ]
+    data["tax_breakdown"] = [
+        {
+            "id": tax_item.id,
+            "tax_type": tax_item.tax_type,
+            "rate": tax_item.rate,
+            "amount": tax_item.amount,
+        }
+        for tax_item in (getattr(doc, "tax_breakdown", None) or [])
     ]
     return data
 
@@ -336,7 +347,7 @@ class DocumentUpdateRequest(BaseModel):
     is_tax_inferred: Optional[bool] = None
     total_amount: Optional[float] = None
     currency: Optional[str] = None
-    payment_status: Optional[str] = None
+    payment_status: Optional[Literal["PAID", "UNPAID", "PARTIAL", "OVERDUE", "UNKNOWN"]] = None
 
 
 @app.patch("/api/documents/{document_id}", dependencies=[Depends(verify_api_key)])
@@ -344,6 +355,8 @@ def patch_document(document_id: int, payload: DocumentUpdateRequest):
     updates = payload.model_dump(exclude_unset=True)
     if not updates:
         raise HTTPException(status_code=400, detail="No fields supplied to update.")
+    if "party_name" in updates:
+        updates["party_name"] = collapse_whitespace(updates["party_name"])
 
     updated = update_document(document_id, updates)
     if updated is None:
@@ -390,6 +403,7 @@ def analytics_summary():
         "purchase_tax": calculate_purchase_tax(documents),
         "total_tax": calculate_total_tax(documents),
         "net_tax": calculate_net_tax(documents),
+        "tax_breakdown": calculate_tax_breakdown(documents),
         "document_count": len(documents),
         "currencies": currencies,
         "has_mixed_currencies": len(currencies) > 1,

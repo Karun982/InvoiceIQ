@@ -19,6 +19,7 @@ from src.analytics import (
     calculate_purchase_tax,
     calculate_total_tax,
     calculate_net_tax,
+    calculate_tax_breakdown,
     calculate_currency_breakdown,
 )
 
@@ -85,9 +86,17 @@ def format_document(doc, include_items: bool = True) -> Dict[str, Any]:
         "tax": tax_val,
         "tax_status": tax_status,
         "is_tax_inferred": is_inferred,
+        "tax_breakdown": [
+            {
+                "tax_type": t.get("tax_type") if isinstance(t, dict) else getattr(t, "tax_type", None),
+                "rate": t.get("rate") if isinstance(t, dict) else getattr(t, "rate", None),
+                "amount": t.get("amount") if isinstance(t, dict) else getattr(t, "amount", None),
+            }
+            for t in (getattr(doc, "tax_breakdown", None) or [])
+        ],
         "total_amount": doc.total_amount,
         "currency": getattr(doc, "currency", None) or "INR",
-        "payment_status": getattr(doc, "payment_status", None) or "Unavailable",
+        "payment_status": getattr(doc, "payment_status", None),
     }
 
     raw_items = getattr(doc, "items", None) or []
@@ -146,6 +155,7 @@ def build_agent_context(
             self.total_amount = d.get("total_amount")
             self.subtotal = d.get("subtotal")
             self.tax = d.get("tax")
+            self.tax_breakdown = d.get("tax_breakdown") or []
             self.currency = d.get("currency")
 
     wrappers = [DocWrapper(d) for d in all_docs]
@@ -169,6 +179,7 @@ def build_agent_context(
     purchase_tax = calculate_purchase_tax(wrappers)
     combined_tax = calculate_total_tax(wrappers)
     net_tax = calculate_net_tax(wrappers)
+    tax_breakdown = calculate_tax_breakdown(wrappers)
     by_currency = calculate_currency_breakdown(wrappers)
     currencies = list(by_currency.keys())
 
@@ -191,6 +202,7 @@ def build_agent_context(
             "total_tax_paid_on_purchases": purchase_tax,
             "combined_tax": combined_tax,
             "net_tax_payable": net_tax,
+            "tax_breakdown": tax_breakdown,
             "net_balance_sales_minus_purchases": net_balance,
             "estimated_profit": estimated_profit,
             "by_currency": by_currency,
@@ -283,7 +295,11 @@ CORE ACCURACY & SECURITY REQUIREMENTS:
    - Report Net Balance (Sales - Purchases), Estimated Profit (Sales - Purchases - Expenses), and Net Tax Payable (Sales Tax - Purchase Tax) accurately from `summary`.
 4. Taxes & Line-Item Discrepancies:
    - Clearly distinguish explicitly extracted taxes (`tax_status`: explicit) from inferred taxes (`is_tax_inferred = true`).
-   - If a line item has `is_inconsistent = true`, report the reconciled `amount` and explicitly mention the `raw_ocr_amount` and `inconsistency_note`."""
+   - When asked for a GST breakdown, report CGST, SGST, and IGST separately using `tax_breakdown` (and `summary.tax_breakdown` split into collected on sales vs. paid on purchases). If no `tax_breakdown` entries exist, fall back to the single `tax` total.
+   - If a line item has `is_inconsistent = true`, report the reconciled `amount` and explicitly mention the `raw_ocr_amount` and `inconsistency_note`.
+5. Payment Status:
+   - Report the stored `payment_status` value (`PAID`, `UNPAID`, `PARTIAL`, `OVERDUE`).
+   - If `payment_status` is `"UNKNOWN"` or `null`, say `"not stated on the invoice"`. """
 
     user_input = (
         f"<invoice_data_json>\n{payload_json}\n</invoice_data_json>\n\n"

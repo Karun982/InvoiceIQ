@@ -16,6 +16,8 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import declarative_base, sessionmaker, relationship, selectinload
 
+from src.models import collapse_whitespace
+
 
 # =========================================================
 # DATABASE CONFIGURATION
@@ -147,6 +149,12 @@ class DocumentDB(Base):
         cascade="all, delete-orphan",
     )
 
+    tax_breakdown = relationship(
+        "DocumentTaxDB",
+        back_populates="document",
+        cascade="all, delete-orphan",
+    )
+
 
 # =========================================================
 # INVOICE ITEM MODEL
@@ -210,6 +218,48 @@ class InvoiceItemDB(Base):
 
 
 # =========================================================
+# DOCUMENT TAX BREAKDOWN MODEL
+# =========================================================
+
+class DocumentTaxDB(Base):
+
+    __tablename__ = "document_taxes"
+
+    id = Column(
+        Integer,
+        primary_key=True,
+        index=True,
+    )
+
+    document_id = Column(
+        Integer,
+        ForeignKey("documents.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    tax_type = Column(
+        String,
+        nullable=False,
+    )
+
+    rate = Column(
+        Float,
+        nullable=True,
+    )
+
+    amount = Column(
+        Float,
+        nullable=False,
+    )
+
+    document = relationship(
+        "DocumentDB",
+        back_populates="tax_breakdown",
+    )
+
+
+# =========================================================
 # INITIALIZE DATABASE & SAFE MIGRATIONS
 # =========================================================
 
@@ -247,6 +297,18 @@ def init_db():
             conn.execute(
                 text("ALTER TABLE invoice_items ADD COLUMN inconsistency_note VARCHAR;")
             )
+
+        # Idempotent migration: collapse embedded newlines/extra whitespace in party_name
+        rows = conn.execute(
+            text("SELECT id, party_name FROM documents WHERE party_name IS NOT NULL;")
+        ).fetchall()
+        for row_id, raw_party in rows:
+            cleaned_party = collapse_whitespace(raw_party)
+            if cleaned_party != raw_party:
+                conn.execute(
+                    text("UPDATE documents SET party_name = :party_name WHERE id = :id;"),
+                    {"party_name": cleaned_party, "id": row_id},
+                )
         conn.commit()
 
 
@@ -270,6 +332,7 @@ def save_document(document, update_existing: bool = True) -> Tuple[DocumentDB, b
             tx_id = f"AUTO-{uuid.uuid4().hex[:12].upper()}"
 
         doc_type = (getattr(document, "document_type", None) or "OTHER").strip().upper()
+        cleaned_party = collapse_whitespace(getattr(document, "party_name", None))
         now_iso = _utc_now_iso()
 
         existing_document = (
@@ -288,7 +351,7 @@ def save_document(document, update_existing: bool = True) -> Tuple[DocumentDB, b
                 if doc_type:
                     existing_document.document_type = doc_type
                 if document.party_name is not None:
-                    existing_document.party_name = document.party_name
+                    existing_document.party_name = cleaned_party
                 if document.transaction_date is not None:
                     existing_document.transaction_date = document.transaction_date
                 if document.due_date is not None:
@@ -322,10 +385,22 @@ def save_document(document, update_existing: bool = True) -> Tuple[DocumentDB, b
                         )
                         existing_document.items.append(db_item)
 
+                # Replace tax breakdown rows to match latest extracted document
+                if getattr(document, "tax_breakdown", None) is not None:
+                    existing_document.tax_breakdown.clear()
+                    for tax_item in document.tax_breakdown:
+                        db_tax = DocumentTaxDB(
+                            tax_type=tax_item.tax_type,
+                            rate=getattr(tax_item, "rate", None),
+                            amount=tax_item.amount,
+                        )
+                        existing_document.tax_breakdown.append(db_tax)
+
                 db.commit()
                 db.refresh(existing_document)
 
             _ = list(existing_document.items)
+            _ = list(existing_document.tax_breakdown)
             return existing_document, False
 
         # -------------------------------------------------
@@ -334,7 +409,7 @@ def save_document(document, update_existing: bool = True) -> Tuple[DocumentDB, b
         db_document = DocumentDB(
             transaction_id=tx_id,
             document_type=doc_type,
-            party_name=document.party_name,
+            party_name=cleaned_party,
             transaction_date=document.transaction_date,
             due_date=document.due_date,
             subtotal=document.subtotal,
@@ -359,11 +434,20 @@ def save_document(document, update_existing: bool = True) -> Tuple[DocumentDB, b
             )
             db_document.items.append(db_item)
 
+        for tax_item in getattr(document, "tax_breakdown", None) or []:
+            db_tax = DocumentTaxDB(
+                tax_type=tax_item.tax_type,
+                rate=getattr(tax_item, "rate", None),
+                amount=tax_item.amount,
+            )
+            db_document.tax_breakdown.append(db_tax)
+
         db.add(db_document)
         db.commit()
         db.refresh(db_document)
 
         _ = list(db_document.items)
+        _ = list(db_document.tax_breakdown)
         return db_document, True
 
     except Exception:
@@ -382,7 +466,10 @@ def get_all_documents(limit: Optional[int] = None, offset: int = 0) -> List[Docu
     try:
         query = (
             db.query(DocumentDB)
-            .options(selectinload(DocumentDB.items))
+            .options(
+                selectinload(DocumentDB.items),
+                selectinload(DocumentDB.tax_breakdown),
+            )
             .order_by(DocumentDB.id.desc())
         )
         if offset:
@@ -411,7 +498,10 @@ def get_document_by_id(document_id: int) -> Optional[DocumentDB]:
     try:
         return (
             db.query(DocumentDB)
-            .options(selectinload(DocumentDB.items))
+            .options(
+                selectinload(DocumentDB.items),
+                selectinload(DocumentDB.tax_breakdown),
+            )
             .filter(DocumentDB.id == document_id)
             .first()
         )
@@ -429,7 +519,10 @@ def update_document(document_id: int, updates: dict) -> Optional[DocumentDB]:
     try:
         doc = (
             db.query(DocumentDB)
-            .options(selectinload(DocumentDB.items))
+            .options(
+                selectinload(DocumentDB.items),
+                selectinload(DocumentDB.tax_breakdown),
+            )
             .filter(DocumentDB.id == document_id)
             .first()
         )
@@ -452,12 +545,15 @@ def update_document(document_id: int, updates: dict) -> Optional[DocumentDB]:
             if key in allowed_fields:
                 if key == "document_type" and isinstance(value, str):
                     value = value.strip().upper()
+                elif key == "party_name":
+                    value = collapse_whitespace(value)
                 setattr(doc, key, value)
 
         doc.updated_at = _utc_now_iso()
         db.commit()
         db.refresh(doc)
         _ = list(doc.items)
+        _ = list(doc.tax_breakdown)
         return doc
     except Exception:
         db.rollback()
@@ -495,6 +591,7 @@ def reset_database():
     db = SessionLocal()
     try:
         # Delete child records first
+        db.query(DocumentTaxDB).delete(synchronize_session=False)
         db.query(InvoiceItemDB).delete(synchronize_session=False)
         # Delete documents
         db.query(DocumentDB).delete(synchronize_session=False)
