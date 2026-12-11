@@ -348,3 +348,213 @@ def test_extract_invoice_with_mocked_azure_client(tmp_path, monkeypatch):
         ("CGST", 9.0, 45.0),
         ("SGST", 9.0, 45.0),
     ]
+
+
+# =========================================================
+# TAXDETAILS, OCR TEXT FALLBACK, MISMATCH & RE-UPLOAD TESTS
+# =========================================================
+
+def test_inv_s_1001_and_pur_2026_0457_ocr_fallback_db_api_agent_and_reupload(temp_db):
+    inv_s_1001_ocr = (
+        "TAX INVOICE\n"
+        "Invoice No: INV-S-1001\n"
+        "Subtotal: 51,000.00\n"
+        "CGST @ 9%  4,590.00\n"
+        "SGST 9%: 4,590.00\n"
+        "Total Tax: 9,180.00\n"
+        "Grand Total: 60,180.00\n"
+    )
+    inv_s_fields = {
+        "InvoiceId": _field("INV-S-1001"),
+        "CustomerName": _field("Northstar Business Systems"),
+        "SubTotal": _field(currency_amount=51000.0),
+        "TotalTax": _field(currency_amount=9180.0),
+        "InvoiceTotal": _field(currency_amount=60180.0),
+    }
+
+    pur_0457_ocr = (
+        "PURCHASE INVOICE\n"
+        "Invoice No: PUR-2026-0457\n"
+        "Subtotal: 124,000.00\n"
+        "IGST @ 18%  22,320.00\n"
+        "Total Tax: 22,320.00\n"
+        "Total: 146,320.00\n"
+    )
+    pur_fields = {
+        "InvoiceId": _field("PUR-2026-0457"),
+        "VendorName": _field("Apex Industrial"),
+        "SubTotal": _field(currency_amount=124000.0),
+        "TotalTax": _field(currency_amount=22320.0),
+        "InvoiceTotal": _field(currency_amount=146320.0),
+    }
+
+    doc_sales = ip.extract_invoice_from_fields(inv_s_fields, "SALES", raw_text=inv_s_1001_ocr)
+    assert doc_sales.tax == 9180.0
+    assert doc_sales.breakdown_mismatch is False
+    assert [(t.tax_type, t.rate, t.amount) for t in doc_sales.tax_breakdown] == [
+        ("CGST", 9.0, 4590.0),
+        ("SGST", 9.0, 4590.0),
+    ]
+
+    doc_purchase = ip.extract_invoice_from_fields(pur_fields, "PURCHASE", raw_text=pur_0457_ocr)
+    assert doc_purchase.tax == 22320.0
+    assert doc_purchase.breakdown_mismatch is False
+    assert [(t.tax_type, t.rate, t.amount) for t in doc_purchase.tax_breakdown] == [
+        ("IGST", 18.0, 22320.0),
+    ]
+
+    saved_sales, is_new_1 = db_module.save_document(doc_sales)
+    saved_purchase, is_new_2 = db_module.save_document(doc_purchase)
+    assert is_new_1 is True and is_new_2 is True
+
+    # Re-upload INV-S-1001: must replace old rows, not duplicate them
+    reloaded_sales, is_new_reupload = db_module.save_document(doc_sales, update_existing=True)
+    assert is_new_reupload is False
+    assert len(reloaded_sales.tax_breakdown) == 2
+
+    client = TestClient(app)
+    detail = client.get(f"/api/documents/{saved_sales.id}").json()
+    assert detail["breakdown_mismatch"] is False
+    assert [(t["tax_type"], t["rate"], t["amount"]) for t in detail["tax_breakdown"]] == [
+        ("CGST", 9.0, 4590.0),
+        ("SGST", 9.0, 4590.0),
+    ]
+
+    summary = client.get("/api/analytics/summary").json()
+    assert summary["tax_breakdown"]["collected_on_sales"] == {"CGST": 4590.0, "SGST": 4590.0}
+    assert summary["tax_breakdown"]["paid_on_purchases"] == {"IGST": 22320.0}
+    assert summary["tax_breakdown"]["total_by_type"] == {"CGST": 4590.0, "IGST": 22320.0, "SGST": 4590.0}
+
+    ctx = build_agent_context([
+        format_document(db_module.get_document_by_id(saved_sales.id)),
+        format_document(db_module.get_document_by_id(saved_purchase.id)),
+    ])
+    assert ctx["summary"]["tax_breakdown"]["collected_on_sales"] == {"CGST": 4590.0, "SGST": 4590.0}
+    assert ctx["summary"]["tax_breakdown"]["paid_on_purchases"] == {"IGST": 22320.0}
+
+
+def test_tax_details_without_type_labels_uses_ocr_fallback_or_preserves_untyped(caplog):
+    # Case A: Azure returns TaxDetails without type labels, OCR text has typed lines -> uses OCR fallback
+    fields_untyped = {
+        "InvoiceId": _field("INV-UNTYPED-1"),
+        "SubTotal": _field(currency_amount=51000.0),
+        "TotalTax": _field(currency_amount=9180.0),
+        "InvoiceTotal": _field(currency_amount=60180.0),
+        "TaxDetails": _field(
+            value_array=[
+                _field(value_object={"Rate": _field(9.0), "Amount": _field(currency_amount=4590.0)}),
+                _field(value_object={"Rate": _field(9.0), "Amount": _field(currency_amount=4590.0)}),
+            ]
+        ),
+    }
+    with caplog.at_level(logging.DEBUG, logger="src.invoice_processor"):
+        doc_with_text = ip.extract_invoice_from_fields(
+            fields_untyped,
+            "SALES",
+            raw_text="CGST @ 9%  4,590.00\nSGST 9%: 4,590.00",
+        )
+    assert [(t.tax_type, t.rate, t.amount) for t in doc_with_text.tax_breakdown] == [
+        ("CGST", 9.0, 4590.0),
+        ("SGST", 9.0, 4590.0),
+    ]
+    assert "TaxDetails=" in caplog.text
+    assert "TaxItems=" in caplog.text
+    assert "TotalTax=" in caplog.text
+
+    # Case B: Azure returns TaxDetails without type labels and OCR text has no typed lines -> keeps OTHER
+    doc_no_text = ip.extract_invoice_from_fields(fields_untyped, "SALES", raw_text="No typed tax lines")
+    assert [(t.tax_type, t.rate, t.amount) for t in doc_no_text.tax_breakdown] == [
+        ("OTHER", 9.0, 4590.0),
+        ("OTHER", 9.0, 4590.0),
+    ]
+
+
+def test_tax_breakdown_mismatch_sets_flag_and_warns_without_altering_tax(temp_db, caplog):
+    fields = {
+        "InvoiceId": _field("INV-MISMATCH"),
+        "CustomerName": _field("Mismatch Corp"),
+        "SubTotal": _field(currency_amount=1000.0),
+        "TotalTax": _field(currency_amount=200.0),
+        "InvoiceTotal": _field(currency_amount=1200.0),
+        "TaxDetails": _field(
+            value_array=[
+                _field(value_object={"Description": _field("CGST 9%"), "Rate": _field(9.0), "Amount": _field(currency_amount=90.0)}),
+                _field(value_object={"Description": _field("SGST 9%"), "Rate": _field(9.0), "Amount": _field(currency_amount=90.0)}),
+            ]
+        ),
+    }
+    with caplog.at_level(logging.WARNING, logger="src.invoice_processor"):
+        doc = ip.extract_invoice_from_fields(fields, "SALES")
+
+    assert doc.tax == 200.0
+    assert doc.breakdown_mismatch is True
+    assert len(doc.tax_breakdown) == 2
+    assert "does not match extracted total tax" in caplog.text
+
+    saved, _ = db_module.save_document(doc)
+    assert saved.breakdown_mismatch is True
+    assert saved.tax == 200.0
+
+
+# =========================================================
+# SESSION ISOLATION & CLEAR SESSION DOCUMENTS
+# =========================================================
+
+def test_session_isolation_and_clear_session_documents(temp_db):
+    fields_a = {
+        "InvoiceId": _field("INV-SHARED-1"),
+        "CustomerName": _field("Session A Customer"),
+        "SubTotal": _field(currency_amount=1000.0),
+        "TotalTax": _field(currency_amount=180.0),
+        "InvoiceTotal": _field(currency_amount=1180.0),
+    }
+    fields_b = {
+        "InvoiceId": _field("INV-SHARED-1"),
+        "CustomerName": _field("Session B Customer"),
+        "SubTotal": _field(currency_amount=5000.0),
+        "TotalTax": _field(currency_amount=900.0),
+        "InvoiceTotal": _field(currency_amount=5900.0),
+    }
+
+    doc_a, is_new_a = db_module.save_document(
+        ip.extract_invoice_from_fields(fields_a, "SALES"),
+        session_id="session-a",
+    )
+    doc_b, is_new_b = db_module.save_document(
+        ip.extract_invoice_from_fields(fields_b, "SALES"),
+        session_id="session-b",
+    )
+    assert is_new_a is True and is_new_b is True
+    assert doc_a.id != doc_b.id
+
+    client = TestClient(app)
+
+    # List & analytics are isolated per X-Session-Id
+    list_a = client.get("/api/documents", headers={"X-Session-Id": "session-a"}).json()
+    list_b = client.get("/api/documents", headers={"X-Session-Id": "session-b"}).json()
+    assert list_a["total"] == 1
+    assert list_a["documents"][0]["party_name"] == "Session A Customer"
+    assert list_b["total"] == 1
+    assert list_b["documents"][0]["party_name"] == "Session B Customer"
+
+    summary_a = client.get("/api/analytics/summary", headers={"X-Session-Id": "session-a"}).json()
+    summary_b = client.get("/api/analytics/summary", headers={"X-Session-Id": "session-b"}).json()
+    assert summary_a["revenue"] == 1180.0
+    assert summary_b["revenue"] == 5900.0
+
+    # Cross-session access returns 404
+    assert client.get(f"/api/documents/{doc_b.id}", headers={"X-Session-Id": "session-a"}).status_code == 404
+    assert client.patch(
+        f"/api/documents/{doc_b.id}",
+        headers={"X-Session-Id": "session-a"},
+        json={"payment_status": "PAID"},
+    ).status_code == 404
+
+    # DELETE /api/documents requires X-Session-Id and clears only that session
+    assert client.delete("/api/documents").status_code == 400
+    clear_a = client.delete("/api/documents", headers={"X-Session-Id": "session-a"})
+    assert clear_a.status_code == 200
+    assert clear_a.json()["deleted_count"] == 1
+
+    assert client.get("/api/documents", headers={"X-Session-Id": "session-a"}).json()["total"] == 0
+    assert client.get("/api/documents", headers={"X-Session-Id": "session-b"}).json()["total"] == 1

@@ -329,11 +329,13 @@ def extract_tax(
         ],
     )
 
-    # 2. TaxItems array
+    # 2. TaxDetails / TaxItems array
     tax_items_sum = 0.0
     tax_items_found = False
-    tax_items_field = get_field(fields, "TaxItems") or get_field(fields, "tax_items")
-    if tax_items_field:
+    for tax_array_name in ("TaxDetails", "tax_details", "TaxItems", "tax_items"):
+        tax_items_field = get_field(fields, tax_array_name)
+        if not tax_items_field:
+            continue
         raw_tax_items = getattr(tax_items_field, "value_array", None)
         if raw_tax_items is None:
             if isinstance(tax_items_field, (list, tuple)):
@@ -354,6 +356,8 @@ def extract_tax(
                     if amt is not None and amt > 0:
                         tax_items_sum += amt
                         tax_items_found = True
+        if tax_items_found:
+            break
 
     # 3. Component fields (CGST, SGST, IGST)
     component_sum = 0.0
@@ -402,7 +406,7 @@ def extract_tax(
 
 
 def _normalize_tax_type(raw_label: Optional[str]) -> str:
-    """Normalize an extracted tax label to CGST, SGST, IGST, or OTHER."""
+    """Normalize an extracted tax label to CGST, SGST, IGST, UTGST, CESS, or OTHER."""
     if not raw_label:
         return "OTHER"
     upper = raw_label.upper()
@@ -412,6 +416,10 @@ def _normalize_tax_type(raw_label: Optional[str]) -> str:
         return "SGST"
     if "IGST" in upper:
         return "IGST"
+    if "UTGST" in upper:
+        return "UTGST"
+    if "CESS" in upper:
+        return "CESS"
     return "OTHER"
 
 
@@ -427,21 +435,87 @@ def _extract_rate_from_text(text: Optional[str]) -> Optional[float]:
     return None
 
 
+def _get_field_names(fields: Any) -> List[str]:
+    if not fields:
+        return []
+    if isinstance(fields, dict):
+        return sorted(str(k) for k in fields.keys())
+    return sorted(
+        attr for attr in dir(fields)
+        if not attr.startswith("_") and not callable(getattr(fields, attr, None))
+    )
+
+
+def extract_tax_breakdown_from_text(raw_text: Optional[str]) -> List[TaxBreakdownItem]:
+    """
+    Fallback parser for OCR text lines like:
+      "CGST @ 9%  4,590.00"
+      "SGST 9%: 4,590.00"
+      "IGST @ 18%  22,320.00"
+    """
+    if not raw_text:
+        return []
+
+    pattern = re.compile(
+        r"(?i)\b(CGST|SGST|IGST|UTGST|CESS)\b"
+        r"[ \t]*(?:@[ \t]*)?"
+        r"(?:(\d+(?:\.\d+)?)[ \t]*%?)?"
+        r"[ \t]*[:\-]?[ \t]*"
+        r"(?:[₹$€£¥]|INR|Rs\.?)?[ \t]*"
+        r"(\d[\d,]*(?:\.\d+)?)(?![ \t]*%)"
+    )
+
+    breakdown: List[TaxBreakdownItem] = []
+    for line in str(raw_text).splitlines():
+        for match in pattern.finditer(line):
+            tax_type = match.group(1).upper()
+            rate_str = match.group(2)
+            amt_str = match.group(3)
+
+            rate = float(rate_str) if rate_str is not None else None
+            amt = normalize_number(amt_str)
+            if amt is None or amt <= 0:
+                continue
+
+            breakdown.append(
+                TaxBreakdownItem(
+                    tax_type=tax_type,
+                    rate=rate,
+                    amount=round(amt, 2),
+                )
+            )
+
+    return breakdown
+
+
 def extract_tax_breakdown(
     fields: Any,
     is_tax_inferred: bool = False,
+    raw_text: Optional[str] = None,
 ) -> List[TaxBreakdownItem]:
     """
-    Extract itemized tax breakdown (CGST, SGST, IGST, OTHER) from Azure TaxItems
-    or top-level component fields. Returns [] when tax is inferred.
+    Extract itemized tax breakdown (CGST, SGST, IGST, UTGST, CESS, OTHER) from Azure
+    TaxDetails / TaxItems or top-level component fields, falling back to OCR text
+    when Azure returns no typed breakdown. Returns [] when tax is inferred.
     """
     if is_tax_inferred:
         return []
 
+    logger.debug(
+        "Azure tax fields inspection: field_names=%s TaxDetails=%r TaxItems=%r TotalTax=%r",
+        _get_field_names(fields),
+        get_field(fields, "TaxDetails"),
+        get_field(fields, "TaxItems"),
+        get_field(fields, "TotalTax"),
+    )
+
     breakdown: List[TaxBreakdownItem] = []
 
-    tax_items_field = get_field(fields, "TaxItems") or get_field(fields, "tax_items")
-    if tax_items_field:
+    for tax_array_name in ("TaxDetails", "tax_details", "TaxItems", "tax_items"):
+        tax_items_field = get_field(fields, tax_array_name)
+        if not tax_items_field:
+            continue
+
         raw_tax_items = getattr(tax_items_field, "value_array", None)
         if raw_tax_items is None:
             if isinstance(tax_items_field, (list, tuple)):
@@ -491,22 +565,28 @@ def extract_tax_breakdown(
                     )
                 )
 
-    if breakdown:
-        return breakdown
-
-    # Fallback to top-level CGST/SGST/IGST fields if TaxItems array was absent
-    for comp_name in ("CGST", "SGST", "IGST", "GST"):
-        comp_field = get_field(fields, comp_name)
-        if comp_field is not None:
-            amt = normalize_number(get_field_value(comp_field))
-            if amt is not None and amt > 0:
-                breakdown.append(
-                    TaxBreakdownItem(
-                        tax_type=comp_name if comp_name in {"CGST", "SGST", "IGST"} else "OTHER",
-                        rate=None,
-                        amount=round(amt, 2),
+    if not breakdown:
+        # Fallback to top-level CGST/SGST/IGST/UTGST/CESS fields if array fields were absent
+        for comp_name in ("CGST", "SGST", "IGST", "UTGST", "CESS", "GST"):
+            comp_field = get_field(fields, comp_name)
+            if comp_field is not None:
+                amt = normalize_number(get_field_value(comp_field))
+                if amt is not None and amt > 0:
+                    breakdown.append(
+                        TaxBreakdownItem(
+                            tax_type=comp_name if comp_name != "GST" else "OTHER",
+                            rate=None,
+                            amount=round(amt, 2),
+                        )
                     )
-                )
+
+    typed_types = {"CGST", "SGST", "IGST", "UTGST", "CESS"}
+    has_typed_breakdown = any(item.tax_type in typed_types for item in breakdown)
+
+    if not has_typed_breakdown and raw_text:
+        text_breakdown = extract_tax_breakdown_from_text(raw_text)
+        if text_breakdown:
+            return text_breakdown
 
     return breakdown
 
@@ -1106,7 +1186,22 @@ def extract_invoice_from_fields(
         total_amount=total_amount,
         items=items,
     )
-    tax_breakdown = extract_tax_breakdown(fields, is_tax_inferred=is_tax_inferred)
+    tax_breakdown = extract_tax_breakdown(
+        fields,
+        is_tax_inferred=is_tax_inferred,
+        raw_text=raw_text,
+    )
+    breakdown_mismatch = False
+    if tax_breakdown and tax is not None:
+        breakdown_sum = round(sum(item.amount for item in tax_breakdown), 2)
+        if abs(breakdown_sum - round(tax, 2)) > 0.01:
+            breakdown_mismatch = True
+            logger.warning(
+                "Tax breakdown sum (%.2f) does not match extracted total tax (%.2f) for transaction_id=%s",
+                breakdown_sum,
+                tax,
+                transaction_id,
+            )
 
     # If total_amount is missing but subtotal and tax are known:
     if total_amount is None and subtotal is not None:
@@ -1122,6 +1217,7 @@ def extract_invoice_from_fields(
         tax=tax,
         is_tax_inferred=is_tax_inferred,
         tax_breakdown=tax_breakdown,
+        breakdown_mismatch=breakdown_mismatch,
         total_amount=total_amount,
         currency=currency,
         payment_status=payment_status,

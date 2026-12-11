@@ -37,6 +37,7 @@ class BusinessDocument(BaseModel):
     tax: Optional[float] = None
     is_tax_inferred: Optional[bool] = False
     tax_breakdown: List[TaxBreakdownItem] = []
+    breakdown_mismatch: Optional[bool] = False
     total_amount: Optional[float] = None
 
     currency: Optional[str] = None

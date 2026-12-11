@@ -86,6 +86,7 @@ def format_document(doc, include_items: bool = True) -> Dict[str, Any]:
         "tax": tax_val,
         "tax_status": tax_status,
         "is_tax_inferred": is_inferred,
+        "breakdown_mismatch": bool(getattr(doc, "breakdown_mismatch", False)),
         "tax_breakdown": [
             {
                 "tax_type": t.get("tax_type") if isinstance(t, dict) else getattr(t, "tax_type", None),
@@ -120,15 +121,18 @@ def format_document(doc, include_items: bool = True) -> Dict[str, Any]:
     return formatted
 
 
-def get_invoice(document_id: int):
-    document = get_document_by_id(document_id)
+def get_invoice(document_id: int, session_id: Optional[str] = None):
+    document = get_document_by_id(document_id, session_id=session_id)
     if document is None:
         return None
     return format_document(document)
 
 
-def get_all_invoices(max_detailed: Optional[int] = None) -> List[Dict[str, Any]]:
-    docs = get_all_documents()
+def get_all_invoices(
+    max_detailed: Optional[int] = None,
+    session_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    docs = get_all_documents(session_id=session_id)
     if max_detailed is None:
         return [format_document(d) for d in docs]
     return [
@@ -246,8 +250,14 @@ def ask_agent(
     question: str,
     document_id: Optional[int] = None,
     history: Optional[List[Dict[str, str]]] = None,
+    session_id: Optional[str] = None,
 ):
-    return ask_business_agent(question, document_id=document_id, history=history)
+    return ask_business_agent(
+        question,
+        document_id=document_id,
+        history=history,
+        session_id=session_id,
+    )
 
 
 def ask_business_agent(
@@ -255,15 +265,16 @@ def ask_business_agent(
     document_id: Optional[int] = None,
     client: Optional[OpenAI] = None,
     history: Optional[List[Dict[str, str]]] = None,
+    session_id: Optional[str] = None,
 ) -> str:
     if document_id is not None:
-        target_doc = get_invoice(document_id)
+        target_doc = get_invoice(document_id, session_id=session_id)
         if target_doc is None:
             return "The requested invoice could not be found."
         all_docs = [target_doc]
         context_mode = f"FOCUSED ON INVOICE #{target_doc.get('transaction_id') or target_doc.get('id')}"
     else:
-        all_docs = get_all_invoices(max_detailed=MAX_DETAILED_DOCUMENTS)
+        all_docs = get_all_invoices(max_detailed=MAX_DETAILED_DOCUMENTS, session_id=session_id)
         context_mode = "ALL UPLOADED INVOICES"
 
     if not all_docs:

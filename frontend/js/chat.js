@@ -6,7 +6,16 @@ const form = document.getElementById("chat-form");
 const input = document.getElementById("chat-input");
 const sendBtn = document.getElementById("chat-send-btn");
 const clearChatBtn = document.getElementById("clear-chat-btn");
+const clearInvoicesBtn = document.getElementById("clear-invoices-btn");
 const messages = document.getElementById("messages");
+
+function getSessionHeaders(extraHeaders) {
+  const headers = Object.assign({}, extraHeaders || {});
+  if (typeof window.getInvoiceIQSessionId === "function") {
+    headers["X-Session-Id"] = window.getInvoiceIQSessionId();
+  }
+  return headers;
+}
 const contextEl = document.getElementById("invoice-context");
 const badgeEl = document.getElementById("chat-context-badge");
 
@@ -230,7 +239,9 @@ function setComposerBusy(busy) {
 
 async function loadLedgerContext() {
   try {
-    const res = await fetch(`${API_URL}/api/documents?limit=200`);
+    const res = await fetch(`${API_URL}/api/documents?limit=200`, {
+      headers: getSessionHeaders()
+    });
     if (!res.ok) {
       renderEmptyState();
       return;
@@ -313,7 +324,7 @@ async function sendMessage(q) {
   try {
     const res = await fetch(`${API_URL}/api/chat`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: getSessionHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({
         message: trimmed,
         history: chatHistory.slice(-10)
@@ -370,6 +381,36 @@ if (clearChatBtn) {
     chatHistory = [];
     messages.innerHTML = "";
     addMessage("Chat history cleared. Ask any question across your uploaded invoices.", "ai");
+  });
+}
+
+if (clearInvoicesBtn) {
+  clearInvoicesBtn.addEventListener("click", async () => {
+    if (isSending) return;
+    if (!window.confirm("Remove all uploaded invoices for this browser session?")) {
+      return;
+    }
+
+    clearInvoicesBtn.disabled = true;
+    try {
+      const res = await fetch(`${API_URL}/api/documents`, {
+        method: "DELETE",
+        headers: getSessionHeaders()
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(typeof data.detail === "string" ? data.detail : "Failed to clear invoices.");
+      }
+
+      chatHistory = [];
+      messages.innerHTML = "";
+      renderEmptyState();
+      addMessage("All uploaded invoices for your session have been cleared. Upload new documents anytime.", "ai");
+    } catch (e) {
+      addMessage(`Could not clear invoices: ${e.message}`, "ai");
+    } finally {
+      clearInvoicesBtn.disabled = false;
+    }
   });
 }
 

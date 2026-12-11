@@ -232,8 +232,14 @@ document.addEventListener("DOMContentLoaded", function () {
                 formData.append("file", file);
                 formData.append("document_type", docType);
 
+                const headers = {};
+                if (typeof window.getInvoiceIQSessionId === "function") {
+                    headers["X-Session-Id"] = window.getInvoiceIQSessionId();
+                }
+
                 const response = await fetch(`${API_URL}/api/documents/upload`, {
                     method: "POST",
+                    headers: headers,
                     body: formData
                 });
 

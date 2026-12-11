@@ -11,6 +11,7 @@ from sqlalchemy import (
     Float,
     Boolean,
     ForeignKey,
+    UniqueConstraint,
     event,
     text,
 )
@@ -67,6 +68,9 @@ Base = declarative_base()
 class DocumentDB(Base):
 
     __tablename__ = "documents"
+    __table_args__ = (
+        UniqueConstraint("session_id", "transaction_id", name="uq_session_transaction_id"),
+    )
 
     id = Column(
         Integer,
@@ -74,9 +78,14 @@ class DocumentDB(Base):
         index=True,
     )
 
+    session_id = Column(
+        String,
+        index=True,
+        nullable=True,
+    )
+
     transaction_id = Column(
         String,
-        unique=True,
         index=True,
         nullable=False,
     )
@@ -113,6 +122,12 @@ class DocumentDB(Base):
     )
 
     is_tax_inferred = Column(
+        Boolean,
+        default=False,
+        nullable=True,
+    )
+
+    breakdown_mismatch = Column(
         Boolean,
         default=False,
         nullable=True,
@@ -274,6 +289,17 @@ def init_db():
             conn.execute(
                 text("ALTER TABLE documents ADD COLUMN is_tax_inferred BOOLEAN DEFAULT 0;")
             )
+        if "breakdown_mismatch" not in doc_columns:
+            conn.execute(
+                text("ALTER TABLE documents ADD COLUMN breakdown_mismatch BOOLEAN DEFAULT 0;")
+            )
+        if "session_id" not in doc_columns:
+            conn.execute(
+                text("ALTER TABLE documents ADD COLUMN session_id VARCHAR;")
+            )
+        conn.execute(
+            text("CREATE INDEX IF NOT EXISTS ix_documents_session_id ON documents (session_id);")
+        )
         if "created_at" not in doc_columns:
             conn.execute(
                 text("ALTER TABLE documents ADD COLUMN created_at VARCHAR;")
@@ -298,6 +324,66 @@ def init_db():
                 text("ALTER TABLE invoice_items ADD COLUMN inconsistency_note VARCHAR;")
             )
 
+        # Migrate legacy global UNIQUE(transaction_id) to per-session UNIQUE(session_id, transaction_id)
+        table_sql_row = conn.execute(
+            text("SELECT sql FROM sqlite_master WHERE type='table' AND name='documents';")
+        ).fetchone()
+        table_sql = (table_sql_row[0] if table_sql_row else "") or ""
+        if "uq_session_transaction_id" not in table_sql:
+            conn.commit()
+            conn.execute(text("PRAGMA foreign_keys=OFF;"))
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE documents_new (
+                        id INTEGER NOT NULL PRIMARY KEY,
+                        session_id VARCHAR,
+                        transaction_id VARCHAR NOT NULL,
+                        document_type VARCHAR NOT NULL,
+                        party_name VARCHAR,
+                        transaction_date VARCHAR,
+                        due_date VARCHAR,
+                        subtotal FLOAT,
+                        tax FLOAT,
+                        is_tax_inferred BOOLEAN DEFAULT 0,
+                        breakdown_mismatch BOOLEAN DEFAULT 0,
+                        total_amount FLOAT,
+                        currency VARCHAR,
+                        payment_status VARCHAR,
+                        created_at VARCHAR,
+                        updated_at VARCHAR,
+                        CONSTRAINT uq_session_transaction_id UNIQUE (session_id, transaction_id)
+                    );
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO documents_new (
+                        id, session_id, transaction_id, document_type, party_name,
+                        transaction_date, due_date, subtotal, tax, is_tax_inferred,
+                        breakdown_mismatch, total_amount, currency, payment_status,
+                        created_at, updated_at
+                    )
+                    SELECT
+                        id, session_id, transaction_id, document_type, party_name,
+                        transaction_date, due_date, subtotal, tax, is_tax_inferred,
+                        breakdown_mismatch, total_amount, currency, payment_status,
+                        created_at, updated_at
+                    FROM documents;
+                    """
+                )
+            )
+            conn.execute(text("DROP TABLE documents;"))
+            conn.execute(text("ALTER TABLE documents_new RENAME TO documents;"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_documents_id ON documents (id);"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_documents_session_id ON documents (session_id);"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_documents_transaction_id ON documents (transaction_id);"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_documents_document_type ON documents (document_type);"))
+            conn.commit()
+            conn.execute(text("PRAGMA foreign_keys=ON;"))
+
         # Idempotent migration: collapse embedded newlines/extra whitespace in party_name
         rows = conn.execute(
             text("SELECT id, party_name FROM documents WHERE party_name IS NOT NULL;")
@@ -316,10 +402,14 @@ def init_db():
 # SAVE DOCUMENT
 # =========================================================
 
-def save_document(document, update_existing: bool = True) -> Tuple[DocumentDB, bool]:
+def save_document(
+    document,
+    update_existing: bool = True,
+    session_id: Optional[str] = None,
+) -> Tuple[DocumentDB, bool]:
     """
     Save a business document and its line items to SQLite.
-    If a document with the same transaction_id exists:
+    If a document with the same transaction_id (within the same session_id) exists:
       - If update_existing is True, updates fields and line items, returning (doc, False).
       - If update_existing is False, returns (doc, False) without modifying.
     If it is a new document, inserts and returns (doc, True).
@@ -331,17 +421,17 @@ def save_document(document, update_existing: bool = True) -> Tuple[DocumentDB, b
         if not tx_id:
             tx_id = f"AUTO-{uuid.uuid4().hex[:12].upper()}"
 
+        norm_session_id = (session_id or "").strip() or None
         doc_type = (getattr(document, "document_type", None) or "OTHER").strip().upper()
         cleaned_party = collapse_whitespace(getattr(document, "party_name", None))
         now_iso = _utc_now_iso()
 
-        existing_document = (
-            db.query(DocumentDB)
-            .filter(
-                DocumentDB.transaction_id == tx_id
-            )
-            .first()
-        )
+        existing_query = db.query(DocumentDB).filter(DocumentDB.transaction_id == tx_id)
+        if norm_session_id is not None:
+            existing_query = existing_query.filter(DocumentDB.session_id == norm_session_id)
+        else:
+            existing_query = existing_query.filter(DocumentDB.session_id.is_(None))
+        existing_document = existing_query.first()
 
         # -------------------------------------------------
         # DUPLICATE / EXISTING DOCUMENT HANDLING
@@ -362,6 +452,8 @@ def save_document(document, update_existing: bool = True) -> Tuple[DocumentDB, b
                     existing_document.tax = document.tax
                 if getattr(document, "is_tax_inferred", None) is not None:
                     existing_document.is_tax_inferred = document.is_tax_inferred
+                if getattr(document, "breakdown_mismatch", None) is not None:
+                    existing_document.breakdown_mismatch = document.breakdown_mismatch
                 if document.total_amount is not None:
                     existing_document.total_amount = document.total_amount
                 if document.currency is not None:
@@ -407,6 +499,7 @@ def save_document(document, update_existing: bool = True) -> Tuple[DocumentDB, b
         # CREATE NEW DOCUMENT
         # -------------------------------------------------
         db_document = DocumentDB(
+            session_id=norm_session_id,
             transaction_id=tx_id,
             document_type=doc_type,
             party_name=cleaned_party,
@@ -415,6 +508,7 @@ def save_document(document, update_existing: bool = True) -> Tuple[DocumentDB, b
             subtotal=document.subtotal,
             tax=document.tax,
             is_tax_inferred=getattr(document, "is_tax_inferred", False),
+            breakdown_mismatch=getattr(document, "breakdown_mismatch", False),
             total_amount=document.total_amount,
             currency=document.currency,
             payment_status=document.payment_status,
@@ -461,17 +555,24 @@ def save_document(document, update_existing: bool = True) -> Tuple[DocumentDB, b
 # GET ALL DOCUMENTS
 # =========================================================
 
-def get_all_documents(limit: Optional[int] = None, offset: int = 0) -> List[DocumentDB]:
+def get_all_documents(
+    limit: Optional[int] = None,
+    offset: int = 0,
+    session_id: Optional[str] = None,
+) -> List[DocumentDB]:
     db = SessionLocal()
     try:
+        norm_session_id = (session_id or "").strip() or None
         query = (
             db.query(DocumentDB)
             .options(
                 selectinload(DocumentDB.items),
                 selectinload(DocumentDB.tax_breakdown),
             )
-            .order_by(DocumentDB.id.desc())
         )
+        if norm_session_id is not None:
+            query = query.filter(DocumentDB.session_id == norm_session_id)
+        query = query.order_by(DocumentDB.id.desc())
         if offset:
             query = query.offset(offset)
         if limit is not None:
@@ -481,10 +582,14 @@ def get_all_documents(limit: Optional[int] = None, offset: int = 0) -> List[Docu
         db.close()
 
 
-def count_documents() -> int:
+def count_documents(session_id: Optional[str] = None) -> int:
     db = SessionLocal()
     try:
-        return db.query(DocumentDB).count()
+        norm_session_id = (session_id or "").strip() or None
+        query = db.query(DocumentDB)
+        if norm_session_id is not None:
+            query = query.filter(DocumentDB.session_id == norm_session_id)
+        return query.count()
     finally:
         db.close()
 
@@ -493,18 +598,24 @@ def count_documents() -> int:
 # GET DOCUMENT BY ID
 # =========================================================
 
-def get_document_by_id(document_id: int) -> Optional[DocumentDB]:
+def get_document_by_id(
+    document_id: int,
+    session_id: Optional[str] = None,
+) -> Optional[DocumentDB]:
     db = SessionLocal()
     try:
-        return (
+        norm_session_id = (session_id or "").strip() or None
+        query = (
             db.query(DocumentDB)
             .options(
                 selectinload(DocumentDB.items),
                 selectinload(DocumentDB.tax_breakdown),
             )
             .filter(DocumentDB.id == document_id)
-            .first()
         )
+        if norm_session_id is not None:
+            query = query.filter(DocumentDB.session_id == norm_session_id)
+        return query.first()
     finally:
         db.close()
 
@@ -513,19 +624,26 @@ def get_document_by_id(document_id: int) -> Optional[DocumentDB]:
 # UPDATE / DELETE DOCUMENT
 # =========================================================
 
-def update_document(document_id: int, updates: dict) -> Optional[DocumentDB]:
+def update_document(
+    document_id: int,
+    updates: dict,
+    session_id: Optional[str] = None,
+) -> Optional[DocumentDB]:
     """Update mutable metadata/financial fields on an existing document."""
     db = SessionLocal()
     try:
-        doc = (
+        norm_session_id = (session_id or "").strip() or None
+        query = (
             db.query(DocumentDB)
             .options(
                 selectinload(DocumentDB.items),
                 selectinload(DocumentDB.tax_breakdown),
             )
             .filter(DocumentDB.id == document_id)
-            .first()
         )
+        if norm_session_id is not None:
+            query = query.filter(DocumentDB.session_id == norm_session_id)
+        doc = query.first()
         if doc is None:
             return None
 
@@ -537,6 +655,7 @@ def update_document(document_id: int, updates: dict) -> Optional[DocumentDB]:
             "subtotal",
             "tax",
             "is_tax_inferred",
+            "breakdown_mismatch",
             "total_amount",
             "currency",
             "payment_status",
@@ -562,20 +681,47 @@ def update_document(document_id: int, updates: dict) -> Optional[DocumentDB]:
         db.close()
 
 
-def delete_document(document_id: int) -> bool:
+def delete_document(
+    document_id: int,
+    session_id: Optional[str] = None,
+) -> bool:
     """Delete a document and its cascaded line items by ID."""
     db = SessionLocal()
     try:
-        doc = (
-            db.query(DocumentDB)
-            .filter(DocumentDB.id == document_id)
-            .first()
-        )
+        norm_session_id = (session_id or "").strip() or None
+        query = db.query(DocumentDB).filter(DocumentDB.id == document_id)
+        if norm_session_id is not None:
+            query = query.filter(DocumentDB.session_id == norm_session_id)
+        doc = query.first()
         if doc is None:
             return False
         db.delete(doc)
         db.commit()
         return True
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def clear_session_documents(session_id: str) -> int:
+    """Delete all documents (and cascaded items/taxes) belonging to a session."""
+    norm_session_id = (session_id or "").strip()
+    if not norm_session_id:
+        return 0
+    db = SessionLocal()
+    try:
+        docs = (
+            db.query(DocumentDB)
+            .filter(DocumentDB.session_id == norm_session_id)
+            .all()
+        )
+        count = len(docs)
+        for doc in docs:
+            db.delete(doc)
+        db.commit()
+        return count
     except Exception:
         db.rollback()
         raise

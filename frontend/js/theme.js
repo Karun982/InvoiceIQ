@@ -37,4 +37,17 @@
             });
         });
     });
+    window.getInvoiceIQSessionId = function () {
+        const key = "invoiceiq-session-id";
+        let sessionId = localStorage.getItem(key);
+        if (!sessionId) {
+            if (window.crypto && typeof window.crypto.randomUUID === "function") {
+                sessionId = window.crypto.randomUUID();
+            } else {
+                sessionId = "sess-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+            }
+            localStorage.setItem(key, sessionId);
+        }
+        return sessionId;
+    };
 })();

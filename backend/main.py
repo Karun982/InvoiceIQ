@@ -40,6 +40,7 @@ from src.analytics import (
 from src.models import collapse_whitespace
 from src.classifier import classify_document
 from src.database import (
+    clear_session_documents,
     count_documents,
     delete_document,
     get_all_documents,
@@ -104,6 +105,7 @@ def _serialize_document_summary(doc) -> dict:
         "subtotal": doc.subtotal,
         "tax": doc.tax,
         "is_tax_inferred": getattr(doc, "is_tax_inferred", False),
+        "breakdown_mismatch": getattr(doc, "breakdown_mismatch", False),
         "total_amount": doc.total_amount,
         "currency": doc.currency,
         "payment_status": doc.payment_status,
@@ -197,6 +199,7 @@ def health():
 async def upload_document(
     file: UploadFile = File(...),
     document_type: Optional[str] = Form(None),
+    x_session_id: Optional[str] = Header(default=None, alias="X-Session-Id"),
 ):
     if not file.filename:
         raise HTTPException(
@@ -272,6 +275,7 @@ async def upload_document(
             save_document,
             document,
             True,
+            x_session_id,
         )
 
         return {
@@ -315,9 +319,10 @@ async def upload_document(
 def get_documents(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    x_session_id: Optional[str] = Header(default=None, alias="X-Session-Id"),
 ):
-    documents = get_all_documents(limit=limit, offset=offset)
-    total = count_documents()
+    documents = get_all_documents(limit=limit, offset=offset, session_id=x_session_id)
+    total = count_documents(session_id=x_session_id)
 
     return {
         "success": True,
@@ -328,9 +333,27 @@ def get_documents(
     }
 
 
+@app.delete("/api/documents", dependencies=[Depends(verify_api_key)])
+def clear_documents_for_session(
+    x_session_id: Optional[str] = Header(default=None, alias="X-Session-Id"),
+):
+    session_id = (x_session_id or "").strip()
+    if not session_id:
+        raise HTTPException(status_code=400, detail="X-Session-Id header is required.")
+    deleted_count = clear_session_documents(session_id)
+    return {
+        "success": True,
+        "deleted_count": deleted_count,
+        "message": f"Cleared {deleted_count} document(s) for this session.",
+    }
+
+
 @app.get("/api/documents/{document_id}", dependencies=[Depends(verify_api_key)])
-def get_document_details(document_id: int):
-    document = get_document_by_id(document_id)
+def get_document_details(
+    document_id: int,
+    x_session_id: Optional[str] = Header(default=None, alias="X-Session-Id"),
+):
+    document = get_document_by_id(document_id, session_id=x_session_id)
     if document is None:
         raise HTTPException(status_code=404, detail="Document not found")
 
@@ -351,14 +374,18 @@ class DocumentUpdateRequest(BaseModel):
 
 
 @app.patch("/api/documents/{document_id}", dependencies=[Depends(verify_api_key)])
-def patch_document(document_id: int, payload: DocumentUpdateRequest):
+def patch_document(
+    document_id: int,
+    payload: DocumentUpdateRequest,
+    x_session_id: Optional[str] = Header(default=None, alias="X-Session-Id"),
+):
     updates = payload.model_dump(exclude_unset=True)
     if not updates:
         raise HTTPException(status_code=400, detail="No fields supplied to update.")
     if "party_name" in updates:
         updates["party_name"] = collapse_whitespace(updates["party_name"])
 
-    updated = update_document(document_id, updates)
+    updated = update_document(document_id, updates, session_id=x_session_id)
     if updated is None:
         raise HTTPException(status_code=404, detail="Document not found")
 
@@ -369,8 +396,11 @@ def patch_document(document_id: int, payload: DocumentUpdateRequest):
 
 
 @app.delete("/api/documents/{document_id}", dependencies=[Depends(verify_api_key)])
-def remove_document(document_id: int):
-    deleted = delete_document(document_id)
+def remove_document(
+    document_id: int,
+    x_session_id: Optional[str] = Header(default=None, alias="X-Session-Id"),
+):
+    deleted = delete_document(document_id, session_id=x_session_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Document not found")
 
@@ -385,8 +415,10 @@ def remove_document(document_id: int):
 # =========================================================
 
 @app.get("/api/analytics/summary", dependencies=[Depends(verify_api_key)])
-def analytics_summary():
-    documents = get_all_documents()
+def analytics_summary(
+    x_session_id: Optional[str] = Header(default=None, alias="X-Session-Id"),
+):
+    documents = get_all_documents(session_id=x_session_id)
     by_currency = calculate_currency_breakdown(documents)
     currencies = list(by_currency.keys())
 
@@ -447,14 +479,17 @@ class ChatRequest(BaseModel):
 
 
 @app.post("/api/chat", dependencies=[Depends(verify_api_key)])
-def chat(request: ChatRequest):
+def chat(
+    request: ChatRequest,
+    x_session_id: Optional[str] = Header(default=None, alias="X-Session-Id"),
+):
     question = request.message.strip()
     if not question:
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
 
     try:
         if request.document_id is not None:
-            document = get_document_by_id(request.document_id)
+            document = get_document_by_id(request.document_id, session_id=x_session_id)
             if document is None:
                 raise HTTPException(
                     status_code=404,
@@ -471,6 +506,7 @@ def chat(request: ChatRequest):
             question,
             document_id=request.document_id,
             history=history_payload,
+            session_id=x_session_id,
         )
 
         return {
