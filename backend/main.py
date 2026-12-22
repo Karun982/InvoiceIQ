@@ -65,6 +65,12 @@ def _get_cors_origins() -> List[str]:
         "http://127.0.0.1:5500,http://localhost:5500",
     )
     origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    for env_var in ("VERCEL_URL", "VERCEL_PROJECT_PRODUCTION_URL"):
+        host = (os.getenv(env_var) or "").strip()
+        if host:
+            origin = host if host.startswith("http") else f"https://{host}"
+            if origin not in origins:
+                origins.append(origin)
     return origins or ["http://127.0.0.1:5500", "http://localhost:5500"]
 
 

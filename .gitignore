@@ -20,5 +20,7 @@ data/invoices/*
 .kilo/
 CODEBASE_WALKTHROUGH.txt
 PROJECT_CONTEXT.md
+INTERVIEW_PREP_GUIDE.txt
 
-.tests/tests/
+.pytest_cache/
+.vercel/

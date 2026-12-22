@@ -1,3 +1,4 @@
+import os
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,24 +27,38 @@ from src.models import collapse_whitespace
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-DATABASE_PATH = BASE_DIR / "invoiceiq.db"
 
-DATABASE_URL = f"sqlite:///{DATABASE_PATH}"
+def _resolve_database_url() -> Tuple[Path, str]:
+    env_url = (os.getenv("DATABASE_URL") or "").strip()
+    if env_url:
+        if env_url.startswith("postgres://"):
+            env_url = "postgresql://" + env_url[len("postgres://"):]
+        return BASE_DIR / "invoiceiq.db", env_url
+
+    # Vercel's deployment filesystem (/var/task) is read-only; /tmp is writable.
+    if os.getenv("VERCEL"):
+        db_path = Path("/tmp/invoiceiq.db")
+    else:
+        db_path = BASE_DIR / "invoiceiq.db"
+    return db_path, f"sqlite:///{db_path}"
 
 
-engine = create_engine(
-    DATABASE_URL,
-    connect_args={
-        "check_same_thread": False
-    },
-)
+DATABASE_PATH, DATABASE_URL = _resolve_database_url()
+IS_SQLITE = DATABASE_URL.startswith("sqlite")
+
+_engine_kwargs = {"pool_pre_ping": True}
+if IS_SQLITE:
+    _engine_kwargs["connect_args"] = {"check_same_thread": False}
+
+engine = create_engine(DATABASE_URL, **_engine_kwargs)
 
 
-@event.listens_for(engine, "connect")
-def _set_sqlite_pragma(dbapi_connection, connection_record):
-    cursor = dbapi_connection.cursor()
-    cursor.execute("PRAGMA foreign_keys=ON;")
-    cursor.close()
+if IS_SQLITE:
+    @event.listens_for(engine, "connect")
+    def _set_sqlite_pragma(dbapi_connection, connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON;")
+        cursor.close()
 
 
 def _utc_now_iso() -> str:
@@ -281,108 +296,109 @@ class DocumentTaxDB(Base):
 def init_db():
     Base.metadata.create_all(bind=engine)
 
-    # Safe SQLite column migration check without dropping tables
     with engine.connect() as conn:
-        cursor = conn.execute(text("PRAGMA table_info(documents);"))
-        doc_columns = [row[1] for row in cursor.fetchall()]
-        if "is_tax_inferred" not in doc_columns:
-            conn.execute(
-                text("ALTER TABLE documents ADD COLUMN is_tax_inferred BOOLEAN DEFAULT 0;")
-            )
-        if "breakdown_mismatch" not in doc_columns:
-            conn.execute(
-                text("ALTER TABLE documents ADD COLUMN breakdown_mismatch BOOLEAN DEFAULT 0;")
-            )
-        if "session_id" not in doc_columns:
-            conn.execute(
-                text("ALTER TABLE documents ADD COLUMN session_id VARCHAR;")
-            )
-        conn.execute(
-            text("CREATE INDEX IF NOT EXISTS ix_documents_session_id ON documents (session_id);")
-        )
-        if "created_at" not in doc_columns:
-            conn.execute(
-                text("ALTER TABLE documents ADD COLUMN created_at VARCHAR;")
-            )
-        if "updated_at" not in doc_columns:
-            conn.execute(
-                text("ALTER TABLE documents ADD COLUMN updated_at VARCHAR;")
-            )
-
-        cursor = conn.execute(text("PRAGMA table_info(invoice_items);"))
-        item_columns = [row[1] for row in cursor.fetchall()]
-        if "raw_ocr_amount" not in item_columns:
-            conn.execute(
-                text("ALTER TABLE invoice_items ADD COLUMN raw_ocr_amount FLOAT;")
-            )
-        if "is_inconsistent" not in item_columns:
-            conn.execute(
-                text("ALTER TABLE invoice_items ADD COLUMN is_inconsistent BOOLEAN DEFAULT 0;")
-            )
-        if "inconsistency_note" not in item_columns:
-            conn.execute(
-                text("ALTER TABLE invoice_items ADD COLUMN inconsistency_note VARCHAR;")
-            )
-
-        # Migrate legacy global UNIQUE(transaction_id) to per-session UNIQUE(session_id, transaction_id)
-        table_sql_row = conn.execute(
-            text("SELECT sql FROM sqlite_master WHERE type='table' AND name='documents';")
-        ).fetchone()
-        table_sql = (table_sql_row[0] if table_sql_row else "") or ""
-        if "uq_session_transaction_id" not in table_sql:
-            conn.commit()
-            conn.execute(text("PRAGMA foreign_keys=OFF;"))
-            conn.execute(
-                text(
-                    """
-                    CREATE TABLE documents_new (
-                        id INTEGER NOT NULL PRIMARY KEY,
-                        session_id VARCHAR,
-                        transaction_id VARCHAR NOT NULL,
-                        document_type VARCHAR NOT NULL,
-                        party_name VARCHAR,
-                        transaction_date VARCHAR,
-                        due_date VARCHAR,
-                        subtotal FLOAT,
-                        tax FLOAT,
-                        is_tax_inferred BOOLEAN DEFAULT 0,
-                        breakdown_mismatch BOOLEAN DEFAULT 0,
-                        total_amount FLOAT,
-                        currency VARCHAR,
-                        payment_status VARCHAR,
-                        created_at VARCHAR,
-                        updated_at VARCHAR,
-                        CONSTRAINT uq_session_transaction_id UNIQUE (session_id, transaction_id)
-                    );
-                    """
+        if DATABASE_URL.startswith("sqlite"):
+            # Safe SQLite column migration check without dropping tables
+            cursor = conn.execute(text("PRAGMA table_info(documents);"))
+            doc_columns = [row[1] for row in cursor.fetchall()]
+            if "is_tax_inferred" not in doc_columns:
+                conn.execute(
+                    text("ALTER TABLE documents ADD COLUMN is_tax_inferred BOOLEAN DEFAULT 0;")
                 )
-            )
+            if "breakdown_mismatch" not in doc_columns:
+                conn.execute(
+                    text("ALTER TABLE documents ADD COLUMN breakdown_mismatch BOOLEAN DEFAULT 0;")
+                )
+            if "session_id" not in doc_columns:
+                conn.execute(
+                    text("ALTER TABLE documents ADD COLUMN session_id VARCHAR;")
+                )
             conn.execute(
-                text(
-                    """
-                    INSERT INTO documents_new (
-                        id, session_id, transaction_id, document_type, party_name,
-                        transaction_date, due_date, subtotal, tax, is_tax_inferred,
-                        breakdown_mismatch, total_amount, currency, payment_status,
-                        created_at, updated_at
+                text("CREATE INDEX IF NOT EXISTS ix_documents_session_id ON documents (session_id);")
+            )
+            if "created_at" not in doc_columns:
+                conn.execute(
+                    text("ALTER TABLE documents ADD COLUMN created_at VARCHAR;")
+                )
+            if "updated_at" not in doc_columns:
+                conn.execute(
+                    text("ALTER TABLE documents ADD COLUMN updated_at VARCHAR;")
+                )
+
+            cursor = conn.execute(text("PRAGMA table_info(invoice_items);"))
+            item_columns = [row[1] for row in cursor.fetchall()]
+            if "raw_ocr_amount" not in item_columns:
+                conn.execute(
+                    text("ALTER TABLE invoice_items ADD COLUMN raw_ocr_amount FLOAT;")
+                )
+            if "is_inconsistent" not in item_columns:
+                conn.execute(
+                    text("ALTER TABLE invoice_items ADD COLUMN is_inconsistent BOOLEAN DEFAULT 0;")
+                )
+            if "inconsistency_note" not in item_columns:
+                conn.execute(
+                    text("ALTER TABLE invoice_items ADD COLUMN inconsistency_note VARCHAR;")
+                )
+
+            # Migrate legacy global UNIQUE(transaction_id) to per-session UNIQUE(session_id, transaction_id)
+            table_sql_row = conn.execute(
+                text("SELECT sql FROM sqlite_master WHERE type='table' AND name='documents';")
+            ).fetchone()
+            table_sql = (table_sql_row[0] if table_sql_row else "") or ""
+            if "uq_session_transaction_id" not in table_sql:
+                conn.commit()
+                conn.execute(text("PRAGMA foreign_keys=OFF;"))
+                conn.execute(
+                    text(
+                        """
+                        CREATE TABLE documents_new (
+                            id INTEGER NOT NULL PRIMARY KEY,
+                            session_id VARCHAR,
+                            transaction_id VARCHAR NOT NULL,
+                            document_type VARCHAR NOT NULL,
+                            party_name VARCHAR,
+                            transaction_date VARCHAR,
+                            due_date VARCHAR,
+                            subtotal FLOAT,
+                            tax FLOAT,
+                            is_tax_inferred BOOLEAN DEFAULT 0,
+                            breakdown_mismatch BOOLEAN DEFAULT 0,
+                            total_amount FLOAT,
+                            currency VARCHAR,
+                            payment_status VARCHAR,
+                            created_at VARCHAR,
+                            updated_at VARCHAR,
+                            CONSTRAINT uq_session_transaction_id UNIQUE (session_id, transaction_id)
+                        );
+                        """
                     )
-                    SELECT
-                        id, session_id, transaction_id, document_type, party_name,
-                        transaction_date, due_date, subtotal, tax, is_tax_inferred,
-                        breakdown_mismatch, total_amount, currency, payment_status,
-                        created_at, updated_at
-                    FROM documents;
-                    """
                 )
-            )
-            conn.execute(text("DROP TABLE documents;"))
-            conn.execute(text("ALTER TABLE documents_new RENAME TO documents;"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_documents_id ON documents (id);"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_documents_session_id ON documents (session_id);"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_documents_transaction_id ON documents (transaction_id);"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_documents_document_type ON documents (document_type);"))
-            conn.commit()
-            conn.execute(text("PRAGMA foreign_keys=ON;"))
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO documents_new (
+                            id, session_id, transaction_id, document_type, party_name,
+                            transaction_date, due_date, subtotal, tax, is_tax_inferred,
+                            breakdown_mismatch, total_amount, currency, payment_status,
+                            created_at, updated_at
+                        )
+                        SELECT
+                            id, session_id, transaction_id, document_type, party_name,
+                            transaction_date, due_date, subtotal, tax, is_tax_inferred,
+                            breakdown_mismatch, total_amount, currency, payment_status,
+                            created_at, updated_at
+                        FROM documents;
+                        """
+                    )
+                )
+                conn.execute(text("DROP TABLE documents;"))
+                conn.execute(text("ALTER TABLE documents_new RENAME TO documents;"))
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_documents_id ON documents (id);"))
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_documents_session_id ON documents (session_id);"))
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_documents_transaction_id ON documents (transaction_id);"))
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_documents_document_type ON documents (document_type);"))
+                conn.commit()
+                conn.execute(text("PRAGMA foreign_keys=ON;"))
 
         # Idempotent migration: collapse embedded newlines/extra whitespace in party_name
         rows = conn.execute(

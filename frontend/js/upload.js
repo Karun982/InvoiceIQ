@@ -1,7 +1,11 @@
 document.addEventListener("DOMContentLoaded", function () {
     const host = window.location.hostname || "127.0.0.1";
-    const isBackendUi = window.location.pathname.startsWith("/ui");
-    const API_URL = window.INVOICEIQ_API_URL || (isBackendUi ? window.location.origin : `http://${host}:8000`);
+    const isSeparateDevServer =
+        window.location.protocol === "file:" ||
+        window.location.port === "5500" ||
+        window.location.port === "5501" ||
+        window.location.port === "3000";
+    const API_URL = window.INVOICEIQ_API_URL || (isSeparateDevServer ? `http://${host}:8000` : window.location.origin);
     const MAX_FILE_BYTES = 10 * 1024 * 1024;
     const ALLOWED_EXTENSIONS = new Set(["pdf", "png", "jpg", "jpeg"]);
 
