@@ -4,6 +4,8 @@
 
 InvoiceIQ turns unstructured PDF and image invoices into structured accounting data using **Azure AI Document Intelligence**, reconciles line items and GST in **SQLite**, and lets you query your entire ledger in natural language with **Azure AI Foundry**.
 
+**Live Demo:** [https://invoice-iq-lyart.vercel.app/index.html](https://invoice-iq-lyart.vercel.app/index.html)
+
 ![InvoiceIQ Overview](docs/screenshots/landing-overview.jpg)
 
 ---
@@ -126,23 +128,6 @@ InvoiceIQ/
 
 - **`documents`**: `id`, `transaction_id` (unique), `document_type`, `party_name`, `transaction_date`, `due_date`, `subtotal`, `tax`, `is_tax_inferred`, `total_amount`, `currency`, `payment_status`, `created_at`, `updated_at`
 - **`invoice_items`**: `id`, `document_id` (FK → `documents.id`, cascade delete), `description`, `quantity`, `unit_price`, `amount`, `raw_ocr_amount`, `is_inconsistent`, `inconsistency_note`
-
----
-
-## Deploying to Vercel
-
-InvoiceIQ is configured for single-project full-stack deployment on Vercel (`vercel.json` serves `frontend/` at `/` and routes `/api/*` to the FastAPI serverless function in `api/index.py`).
-
-1. **Import the repository** into Vercel (Framework Preset: **Other**).
-2. **Set Environment Variables** in Vercel Project Settings:
-   - `DOCUMENT_INTELLIGENCE_ENDPOINT`
-   - `DOCUMENT_INTELLIGENCE_API_KEY`
-   - `FOUNDRY_ENDPOINT`
-   - `FOUNDRY_API_KEY`
-   - `FOUNDRY_MODEL` (e.g. `gpt-5-mini`)
-   - `DATABASE_URL` *(recommended for persistence)*: a PostgreSQL connection string (e.g., Neon, Supabase, or Vercel Postgres). Without `DATABASE_URL`, Vercel falls back to ephemeral SQLite in `/tmp/invoiceiq.db`.
-   - Optional: `INVOICEIQ_API_KEY`, `ADMIN_API_KEY`
-3. **Deploy** via the Vercel dashboard or `npx vercel --prod`. Note that Vercel serverless request bodies are capped at 4.5 MB by the platform.
 
 ---
 
